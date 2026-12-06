@@ -1,0 +1,16 @@
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Build & dependencies (for future modularization)
+node_modules/
+dist/
+build/
+.cache/
+*.log
+.env
+.env.*

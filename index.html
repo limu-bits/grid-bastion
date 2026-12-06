@@ -1,0 +1,3105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="dsh-orientation" content="responsive" />
+  <title>方寸堡垒 2.0 Grid Bastion — 动态华容道肉鸽背包塔防</title>
+  <style id="cg-mandatory-style">
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #060913;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-user-select: none;
+      -moz-user-select: none;
+      -ms-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: none;
+      overscroll-behavior: none;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+  "use strict";
+
+  // ============================================================================
+  // 1. 确定性数值配置中心（经 domains/game/scripts/balance_sim.py 2.0 仿真配平）
+  //    - 8 波强度曲线：base=320, rate=0.34 (<35%膨胀红线), 首尾比 7.76x
+  //    - W4 统领对撞：中位 TTK 7.31s (胜率 100%)
+  //    - W8 终焉核对撞：散摆 0% 胜率惜败 vs 异形L核+重炮+7词条满配 8.24s 稳赢
+  // ============================================================================
+  const CONFIG = {
+    maxWaves: 8,
+    armorK: 100,         // 双曲减伤常数 K/(K+DEF)
+    laneMarchDist: 225,  // 归一化行军基准距离（横竖屏 TTK 100% 一致）
+    baseShieldHp: 1000,
+    baseShieldDef: 25,   // 等效基础 EHP = 1250
+    waveRegenPct: 0.16,
+
+    economy: {
+      startGold: 70,
+      baseBuyCost: 26,
+      buyCostStep: 4,
+      buyCostCap: 64,
+      waveClearBonusBase: 34,
+      waveClearBonusPerWave: 11,
+      sellRefundRatio: 0.52,
+    },
+
+    lootPity: {
+      baseRate: 0.12,
+      softStart: 5,
+      softStep: 0.22,
+      hardPity: 8,
+    },
+
+    // 5 类模块：含 1x1 灵活件、1x2 贯穿磁轨重炮、3格 L 型超频反应堆
+    modules: {
+      pulse: {
+        name: "脉冲机炮",
+        short: "脉冲",
+        shapeLabel: "1×1",
+        cells: 1,
+        isSupport: false,
+        color: "#22d3ee",
+        atk: [24, 46, 88, 168],
+        spd: [2.0, 2.15, 2.32, 2.55],
+        crit: 0.10,
+        critMult: 1.75,
+      },
+      prism: {
+        name: "电弧棱镜",
+        short: "电弧",
+        shapeLabel: "1×1",
+        cells: 1,
+        isSupport: false,
+        color: "#e879f9",
+        atk: [19, 36, 68, 130],
+        spd: [1.35, 1.45, 1.58, 1.72],
+        crit: 0.12,
+        critMult: 1.75,
+        chainRatio: 0.65,
+        chainRangeNorm: 0.35,
+        slowPct: 0.28,
+        slowSec: 1.4,
+      },
+      railgun: {
+        name: "磁轨重炮",
+        short: "磁轨",
+        shapeLabel: "1×2可旋",
+        cells: 2,
+        isSupport: false,
+        color: "#10b981",
+        atk: [70, 132, 248, 465],
+        spd: [0.78, 0.86, 0.95, 1.08],
+        crit: 0.18,
+        critMult: 1.85,
+        pierceWidthNorm: 0.085,
+      },
+      battery: {
+        name: "超频电池",
+        short: "电池",
+        shapeLabel: "1×1",
+        cells: 1,
+        isSupport: true,
+        color: "#fbbf24",
+        spdBonusPerLv: 0.35,
+        critBonusPerLv: 0.12,
+      },
+      reactor: {
+        name: "L型超频核",
+        short: "L超频核",
+        shapeLabel: "L型3格",
+        cells: 3,
+        isSupport: true,
+        color: "#f59e0b",
+        spdBonusPerLv: 0.44,
+        critBonusPerLv: 0.15,
+      },
+    },
+
+    // 9 项肉鸽流派质变词条（改变弹道形态、网格供电拓扑与走位反制收益）
+    augments: [
+      {
+        id: "split_shot",
+        name: "分束弹幕",
+        tag: "弹道质变",
+        color: "#22d3ee",
+        maxStack: 2,
+        desc: "所有脉冲机炮每次开火额外散射 +2 发斜向弹丸（造成55%伤害），瞬间铺满扇形弹幕雨。",
+      },
+      {
+        id: "frost_nova",
+        name: "极寒新星",
+        tag: "控制质变",
+        color: "#e879f9",
+        maxStack: 2,
+        desc: "电弧棱镜暴击或35%概率在敌群脚下引爆冰霜新星，范围溅射并深度冻结减速 55%。",
+      },
+      {
+        id: "plasma_rail",
+        name: "超载灼烧轨",
+        tag: "重炮质变",
+        color: "#10b981",
+        maxStack: 2,
+        desc: "磁轨重炮光束加宽并在地面留下 2 秒等离子灼烧带；若无重炮则免费空投 1 门磁轨重炮！",
+      },
+      {
+        id: "wireless_grid",
+        name: "无线感应网",
+        tag: "空间质变",
+        color: "#fbbf24",
+        maxStack: 1,
+        desc: "电池与 L 型超频核供电范围升级为八向九宫格（斜角对角线同样通电），并附赠1块电池！",
+      },
+      {
+        id: "empty_power",
+        name: "精兵空城计",
+        tag: "少塔流派",
+        color: "#a78bfa",
+        maxStack: 2,
+        desc: "背包中每保留 1 个未锁空余格子，全场所有武器最终伤害提升 +15%（高阶少塔流核心）。",
+      },
+      {
+        id: "chain_blast",
+        name: "连锁殉爆",
+        tag: "清场质变",
+        color: "#fb7185",
+        maxStack: 2,
+        desc: "任意敌人被击杀时原地引爆能量核，对周围敌群造成其最大生命值 18% 的范围爆破伤害。",
+      },
+      {
+        id: "dodge_fury",
+        name: "闪避狂暴",
+        tag: "微操流派",
+        color: "#38bdf8",
+        maxStack: 2,
+        desc: "战斗中每次挪动模块或躲开敌方砸格冰封弹，全场炮塔进入 2.8 秒狂暴超频（攻速+55%）。",
+      },
+      {
+        id: "merge_dividend",
+        name: "军工复利",
+        tag: "经济合成",
+        color: "#fde047",
+        maxStack: 2,
+        desc: "每次二合一升阶立即返还 +18 金币，并有 45% 概率在空位免费生成 1 块 Lv.1 超频电池。",
+      },
+      {
+        id: "reactive_shield",
+        name: "反震纳米盾",
+        tag: "护盾反杀",
+        color: "#34d399",
+        maxStack: 2,
+        desc: "防线护盾上限 +350 并立即恢复 350；护盾受击时向全场释放高能电磁反震波轰击全屏敌人。",
+      },
+    ],
+
+    waves: [
+      { wave: 1, spawnInterval: 0.78, bombCd: 999, list: [["swarm", 9], ["runner", 2]] },
+      { wave: 2, spawnInterval: 0.78, bombCd: 5.2, list: [["swarm", 9], ["runner", 4]] },
+      { wave: 3, spawnInterval: 0.74, bombCd: 4.8, list: [["swarm", 8], ["tank", 3], ["runner", 4]] },
+      { wave: 4, spawnInterval: 0.70, bombCd: 4.3, list: [["swarm", 7], ["tank", 3], ["miniboss", 1]] },
+      { wave: 5, spawnInterval: 0.66, bombCd: 4.0, list: [["runner", 7], ["tank", 5], ["swarm", 6]] },
+      { wave: 6, spawnInterval: 0.62, bombCd: 3.8, list: [["tank", 6], ["runner", 8], ["swarm", 7]] },
+      { wave: 7, spawnInterval: 0.58, bombCd: 3.5, list: [["tank", 7], ["runner", 9], ["miniboss", 1]] },
+      { wave: 8, spawnInterval: 0.55, bombCd: 3.2, list: [["runner", 8], ["tank", 6], ["boss", 1]] },
+    ],
+
+    enemies: {
+      swarm:    { name: "迅捷三角", hp: 78,   atk: 26,  def: 6,  spd: 0.85, moveSpd: 44, radius: 11, gold: 8,  score: 16,  color: "#fb7185" },
+      runner:   { name: "裂风梭",   hp: 128,  atk: 34,  def: 12, spd: 1.05, moveSpd: 63, radius: 10, gold: 10, score: 24,  color: "#f97316" },
+      tank:     { name: "重装方盾", hp: 480,  atk: 58,  def: 46, spd: 0.80, moveSpd: 27, radius: 15, gold: 20, score: 52,  color: "#60a5fa" },
+      miniboss: { name: "矩阵统领", hp: 2200, atk: 85,  def: 48, spd: 0.90, moveSpd: 21, radius: 21, gold: 70, score: 200, color: "#c084fc", isBoss: true },
+      boss:     { name: "终焉六角核", hp: 7800, atk: 108, def: 65, spd: 0.95, moveSpd: 17, radius: 26, gold: 180, score: 600, color: "#f43f5e", isBoss: true },
+    },
+  };
+
+  // ============================================================================
+  // 2. 跨平台双模适配层（微信 wx / 抖音 tt / CrazyGames CGBridge / 离线沙箱）
+  // ============================================================================
+  const memStore = Object.create(null);
+  let safeLocalStorage = null;
+  try {
+    const ls = window.localStorage;
+    const probe = "__gb_probe__";
+    ls.setItem(probe, "1");
+    ls.removeItem(probe);
+    safeLocalStorage = ls;
+  } catch (_) {
+    safeLocalStorage = null;
+  }
+
+  addEventListener("contextmenu", (e) => e.preventDefault());
+  addEventListener("wheel", (e) => e.preventDefault(), { passive: false });
+  addEventListener("keydown", (e) => {
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(e.key)) {
+      e.preventDefault();
+    }
+  }, { passive: false });
+
+  const MiniBridge = {
+    adPlaying: false,
+    adBannerText: "",
+    save(key, val) {
+      const fullKey = "grid_bastion_" + key;
+      const raw = typeof val === "string" ? val : JSON.stringify(val);
+      memStore[fullKey] = raw;
+      if (window.CGBridge && typeof window.CGBridge.save === "function") {
+        try { window.CGBridge.save(fullKey, val); return; } catch (_) {}
+      }
+      if (typeof wx !== "undefined" && typeof wx.setStorageSync === "function") {
+        try { wx.setStorageSync(fullKey, raw); return; } catch (_) {}
+      }
+      if (typeof tt !== "undefined" && typeof tt.setStorageSync === "function") {
+        try { tt.setStorageSync(fullKey, raw); return; } catch (_) {}
+      }
+      if (safeLocalStorage) {
+        try { safeLocalStorage.setItem(fullKey, raw); } catch (_) {}
+      }
+    },
+    load(key, fallback) {
+      const fullKey = "grid_bastion_" + key;
+      if (window.CGBridge && typeof window.CGBridge.load === "function") {
+        try {
+          const v = window.CGBridge.load(fullKey, fallback);
+          if (v !== null && v !== undefined) return v;
+        } catch (_) {}
+      }
+      let raw = null;
+      if (typeof wx !== "undefined" && typeof wx.getStorageSync === "function") {
+        try { raw = wx.getStorageSync(fullKey); } catch (_) {}
+      } else if (typeof tt !== "undefined" && typeof tt.getStorageSync === "function") {
+        try { raw = tt.getStorageSync(fullKey); } catch (_) {}
+      } else if (safeLocalStorage) {
+        try { raw = safeLocalStorage.getItem(fullKey); } catch (_) {}
+      }
+      if (!raw && Object.prototype.hasOwnProperty.call(memStore, fullKey)) {
+        raw = memStore[fullKey];
+      }
+      if (raw === null || raw === undefined || raw === "") return fallback;
+      if (typeof fallback !== "string") {
+        try { return JSON.parse(raw); } catch (_) { return fallback; }
+      }
+      return raw;
+    },
+    gameplayStart() {
+      if (window.CGBridge && typeof window.CGBridge.gameplayStart === "function") {
+        try { window.CGBridge.gameplayStart(); } catch (_) {}
+      }
+    },
+    gameplayStop() {
+      if (window.CGBridge && typeof window.CGBridge.gameplayStop === "function") {
+        try { window.CGBridge.gameplayStop(); } catch (_) {}
+      }
+    },
+    happytime() {
+      if (window.CGBridge && typeof window.CGBridge.happytime === "function") {
+        try { window.CGBridge.happytime(); } catch (_) {}
+      }
+    },
+    rewardAd(reasonLabel, onReward) {
+      if (this.adPlaying) return;
+      this.adPlaying = true;
+      this.adBannerText = `🎬 正在播放激励视频（${reasonLabel}）...`;
+      const prevMuted = Sfx.platformMuted;
+      Sfx.platformMuted = true;
+
+      const finish = (ok) => {
+        this.adPlaying = false;
+        this.adBannerText = "";
+        Sfx.platformMuted = prevMuted;
+        if (ok && typeof onReward === "function") onReward();
+      };
+
+      if (window.CGBridge && typeof window.CGBridge.requestAd === "function") {
+        try {
+          window.CGBridge.requestAd("rewarded", {
+            onReward: () => finish(true),
+            onDone: (rewarded) => { if (!rewarded) finish(false); },
+          });
+          return;
+        } catch (_) {}
+      }
+
+      const mpApi = (typeof tt !== "undefined" && tt.createRewardedVideoAd) ? tt
+                  : (typeof wx !== "undefined" && wx.createRewardedVideoAd) ? wx : null;
+      if (mpApi && window.__AD_UNIT_ID__) {
+        try {
+          const ad = mpApi.createRewardedVideoAd({ adUnitId: window.__AD_UNIT_ID__ });
+          ad.onClose((res) => finish(Boolean(!res || res.isEnded)));
+          ad.onError(() => finish(true));
+          ad.show().catch(() => ad.load().then(() => ad.show()).catch(() => finish(true)));
+          return;
+        } catch (_) {}
+      }
+
+      setTimeout(() => finish(true), 450);
+    },
+  };
+
+  // ============================================================================
+  // 3. WebAudio 零依赖程序化合成音效
+  // ============================================================================
+  const Sfx = {
+    ctx: null,
+    userMuted: false,
+    platformMuted: false,
+    ensure() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) {
+          this.ctx = new AC();
+          window.__cgAudioCtx = this.ctx;
+        }
+      }
+      if (this.ctx && this.ctx.state === "suspended") {
+        this.ctx.resume().catch(() => {});
+      }
+    },
+    get muted() {
+      return this.userMuted || this.platformMuted;
+    },
+    tone(freq, endFreq, dur, type = "sine", vol = 0.09, delay = 0) {
+      if (this.muted || !this.ctx) return;
+      try {
+        const t0 = this.ctx.currentTime + delay;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, t0);
+        if (endFreq !== freq) {
+          osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), t0 + dur);
+        }
+        gain.gain.setValueAtTime(0.0001, t0);
+        gain.gain.linearRampToValueAtTime(vol, t0 + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + dur + 0.015);
+      } catch (_) {}
+    },
+    shootPulse() { this.tone(640, 260, 0.05, "triangle", 0.045); },
+    shootPrism() { this.tone(880, 420, 0.075, "sawtooth", 0.04); },
+    shootRail() {
+      this.tone(190, 58, 0.16, "sawtooth", 0.11, 0);
+      this.tone(920, 320, 0.12, "triangle", 0.08, 0.01);
+    },
+    rotate() {
+      this.tone(520, 780, 0.06, "triangle", 0.085);
+    },
+    warnPing() {
+      this.tone(740, 740, 0.07, "square", 0.055, 0);
+      this.tone(920, 920, 0.08, "square", 0.055, 0.09);
+    },
+    dodge() {
+      this.tone(587, 880, 0.09, "triangle", 0.1, 0);
+      this.tone(880, 1175, 0.12, "sine", 0.1, 0.06);
+    },
+    freezeHit() {
+      this.tone(420, 140, 0.18, "sawtooth", 0.095);
+    },
+    augmentPick() {
+      [523, 659, 1046].forEach((f, i) => this.tone(f, f * 1.06, 0.13, "triangle", 0.095, i * 0.055));
+    },
+    merge(lv) {
+      const base = 360 + lv * 95;
+      this.tone(base, base * 1.25, 0.09, "triangle", 0.11, 0);
+      this.tone(base * 1.5, base * 2.0, 0.14, "sine", 0.12, 0.06);
+    },
+    buy() { this.tone(440, 660, 0.08, "sine", 0.09); },
+    sell() { this.tone(520, 310, 0.09, "triangle", 0.08); },
+    hitBase() { this.tone(150, 65, 0.14, "sawtooth", 0.11); },
+    kill(isBoss) {
+      if (isBoss) {
+        this.tone(240, 60, 0.28, "sawtooth", 0.14, 0);
+        this.tone(523, 1046, 0.25, "triangle", 0.12, 0.08);
+      } else {
+        this.tone(320, 520, 0.055, "sine", 0.05);
+      }
+    },
+    waveWin() {
+      [523, 659, 784, 1046].forEach((f, i) => this.tone(f, f, 0.12, "triangle", 0.09, i * 0.07));
+    },
+  };
+
+  if (window.CGBridge && typeof window.CGBridge.init === "function") {
+    window.CGBridge.init({
+      onMuteChange: (m) => { Sfx.platformMuted = Boolean(m); },
+      onPauseChange: (p) => { MiniBridge.adPlaying = Boolean(p); },
+    }).catch(() => {});
+  }
+
+  // ============================================================================
+  // 4. 响应式双套几何布局（窄屏 9:16 上下布局 ⇄ 宽屏 16.5:10 左右双栏指挥台）
+  // ============================================================================
+  const canvas = document.getElementById("stage");
+  const ctx = canvas.getContext("2d");
+
+  const PORTRAIT_SPEC = {
+    mode: "portrait",
+    W: 405,
+    H: 720,
+    hudBar: { x: 12, y: 10, w: 294, h: 38 },
+    speedBtn: { x: 312, y: 10, w: 42, h: 38 },
+    muteBtn: { x: 358, y: 10, w: 35, h: 38 },
+    lane: { x: 12, y: 58, w: 381, h: 224 },
+    shield: { x: 12, y: 284, w: 381, h: 18 },
+    infoPos: { x: 202.5, y: 317 },
+    augRowY: 332,
+    cellSize: 60,
+    cellGap: 8,
+    gridX: 70.5,
+    gridY: 352,
+    gridCard: { x: 56.5, y: 340, w: 292, h: 288 },
+    dockZone: { x: 16, y: 636, w: 373, h: 68 },
+    btnBuy: { x: 16, y: 636, w: 126, h: 68 },
+    btnMid: { x: 150, y: 636, w: 104, h: 68 },
+    btnFight: { x: 262, y: 636, w: 127, h: 68 },
+  };
+
+  const LANDSCAPE_SPEC = {
+    mode: "landscape",
+    W: 760,
+    H: 460,
+    hudBar: { x: 14, y: 10, w: 628, h: 38 },
+    speedBtn: { x: 650, y: 10, w: 50, h: 38 },
+    muteBtn: { x: 706, y: 10, w: 40, h: 38 },
+    lane: { x: 14, y: 58, w: 374, h: 360 },
+    shield: { x: 14, y: 422, w: 374, h: 20 },
+    infoPos: { x: 574, y: 63 },
+    augRowY: 78,
+    cellSize: 61,
+    cellGap: 8,
+    gridX: 441,
+    gridY: 98,
+    gridCard: { x: 422, y: 86, w: 304, h: 294 },
+    dockZone: { x: 404, y: 388, w: 342, h: 58 },
+    btnBuy: { x: 404, y: 388, w: 112, h: 58 },
+    btnMid: { x: 522, y: 388, w: 102, h: 58 },
+    btnFight: { x: 630, y: 388, w: 116, h: 58 },
+  };
+
+  let L = PORTRAIT_SPEC;
+  let viewScale = 1;
+  let viewOffsetX = 0;
+  let viewOffsetY = 0;
+  let dpr = 1;
+
+  function resizeCanvas() {
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cw = Math.max(1, window.innerWidth || 405);
+    const ch = Math.max(1, window.innerHeight || 720);
+    canvas.width = Math.max(1, Math.floor(cw * dpr));
+    canvas.height = Math.max(1, Math.floor(ch * dpr));
+
+    L = (cw / ch >= 1.08) ? LANDSCAPE_SPEC : PORTRAIT_SPEC;
+    viewScale = Math.min(cw / L.W, ch / L.H);
+    viewOffsetX = (cw - L.W * viewScale) * 0.5;
+    viewOffsetY = (ch - L.H * viewScale) * 0.5;
+  }
+  addEventListener("resize", resizeCanvas);
+  resizeCanvas();
+
+  function modalRects() {
+    const mw = 336, mh = 310;
+    const mx = (L.W - mw) * 0.5;
+    const my = (L.H - mh) * 0.5;
+    return {
+      card: { x: mx, y: my, w: mw, h: mh },
+      revive: { x: mx + 24, y: my + 186, w: mw - 48, h: 46 },
+      retryGameOver: { x: mx + 24, y: my + 244, w: mw - 48, h: 44 },
+      retryVictory: { x: mx + 24, y: my + 218, w: mw - 48, h: 48 },
+    };
+  }
+
+  function augmentModalRects() {
+    if (L.mode === "landscape") {
+      const mw = 696, mh = 360;
+      const mx = (L.W - mw) * 0.5;
+      const my = (L.H - mh) * 0.5;
+      const cw = 210, ch = 204, gap = 15;
+      const startX = mx + (mw - (cw * 3 + gap * 2)) * 0.5;
+      const cy = my + 82;
+      return {
+        panel: { x: mx, y: my, w: mw, h: mh },
+        cards: [0, 1, 2].map((i) => ({ x: startX + i * (cw + gap), y: cy, w: cw, h: ch })),
+        reroll: { x: mx + (mw - 268) * 0.5, y: my + mh - 56, w: 268, h: 40 },
+      };
+    }
+    const mw = 373, mh = 486;
+    const mx = (L.W - mw) * 0.5;
+    const my = (L.H - mh) * 0.5;
+    const cw = mw - 32, ch = 98, gap = 10;
+    const cy = my + 78;
+    return {
+      panel: { x: mx, y: my, w: mw, h: mh },
+      cards: [0, 1, 2].map((i) => ({ x: mx + 16, y: cy + i * (ch + gap), w: cw, h: ch })),
+      reroll: { x: mx + 36, y: my + mh - 56, w: mw - 72, h: 40 },
+    };
+  }
+
+  // ============================================================================
+  // 5. 异形多格几何与全局状态
+  // ============================================================================
+  function getShapeOffsets(type, rot = 0) {
+    const k = ((rot % 4) + 4) % 4;
+    if (type === "railgun") {
+      return (k % 2 === 0) ? [[0, 0], [1, 0]] : [[0, 0], [0, 1]];
+    }
+    if (type === "reactor") {
+      if (k === 0) return [[0, 0], [1, 0], [1, 1]];
+      if (k === 1) return [[0, 0], [0, 1], [1, 0]];
+      if (k === 2) return [[0, 0], [0, 1], [1, 1]];
+      return [[0, 1], [1, 0], [1, 1]];
+    }
+    return [[0, 0]];
+  }
+
+  function getShapeBounds(type, rot = 0) {
+    const offs = getShapeOffsets(type, rot);
+    let maxR = 0, maxC = 0;
+    for (const [dr, dc] of offs) {
+      if (dr > maxR) maxR = dr;
+      if (dc > maxC) maxC = dc;
+    }
+    return { rows: maxR + 1, cols: maxC + 1, offsets: offs };
+  }
+
+  function getModuleCells(mod, r = mod.r, c = mod.c, rot = mod.rot) {
+    return getShapeOffsets(mod.type, rot).map(([dr, dc]) => [r + dr, c + dc]);
+  }
+
+  let uidCounter = 1;
+  const state = {
+    phase: "prepare", // prepare | combat | augment | gameover | victory
+    wave: 1,
+    gold: CONFIG.economy.startGold,
+    buyCount: 0,
+    pityCounter: 0,
+    score: 0,
+    bestScore: Number(MiniBridge.load("best_score", 0)) || 0,
+    bestWave: Number(MiniBridge.load("best_wave", 1)) || 1,
+    hp: CONFIG.baseShieldHp,
+    maxHp: CONFIG.baseShieldHp,
+    speedMult: 1,
+    reviveUsed: false,
+    cornersUnlocked: false,
+    supplyUsedWave: 0,
+    targetMode: "front",
+
+    modules: [],
+    grid: [],
+    lockedMask: [],
+    frozenCells: [],
+    synergyLinks: [],
+    emptyUnlockedCount: 0,
+    totalExpectedDps: 0,
+
+    augments: Object.create(null), // id -> stack count
+    augmentChoices: [],
+    rerollUsedWave: 0,
+    hasteBuffTimer: 0,
+    hasteBuffBonus: 0,
+    dodgeCount: 0,
+    rotateCount: 0,
+
+    spawnQueue: [],
+    spawnTimer: 0,
+    spawnInterval: 0.8,
+    bombTimer: 4.0,
+    cellBombs: [],
+    plasmaZones: [],  // 磁轨重炮超载灼烧带 { u, widthNorm, dps, life, maxLife }
+    railBeams: [],    // 贯穿光束特效
+    shockwaves: [],   // 新星/殉爆/反震波圆环
+    enemies: [],
+    projectiles: [],
+    lightnings: [],
+    particles: [],
+    floatTexts: [],
+
+    drag: null,
+    toast: { text: "", timer: 0, color: "#38bdf8" },
+    shakeTime: 0,
+    shakeMag: 0,
+    hitstop: 0,
+    clock: 0,
+    fps: 60,
+  };
+
+  function augCount(id) {
+    return state.augments[id] || 0;
+  }
+
+  function showToast(text, color = "#38bdf8", sec = 2.3) {
+    state.toast = { text, timer: sec, color };
+  }
+
+  function makeModule(type, level = 1, r = 0, c = 0, rot = 0) {
+    return {
+      id: uidCounter++,
+      type,
+      level,
+      r,
+      c,
+      rot,
+      cd: Math.random() * 0.18,
+      recoil: 0,
+      spdBonus: 0,
+      critBonus: 0,
+    };
+  }
+
+  function enemyPos(e) {
+    const topPad = 14 + e.radius * 0.5;
+    const botPad = 10 + e.radius * 0.6;
+    const span = Math.max(40, L.lane.h - topPad - botPad);
+    return {
+      x: L.lane.x + e.u * L.lane.w,
+      y: L.lane.y + topPad + e.prog * span,
+    };
+  }
+
+  function cellCenter(r, c) {
+    return {
+      x: L.gridX + c * (L.cellSize + L.cellGap) + L.cellSize * 0.5,
+      y: L.gridY + r * (L.cellSize + L.cellGap) + L.cellSize * 0.5,
+    };
+  }
+
+  function moduleVisualCenter(mod, baseR = mod.r, baseC = mod.c, rot = mod.rot) {
+    const cells = getShapeOffsets(mod.type, rot);
+    let sx = 0, sy = 0;
+    for (const [dr, dc] of cells) {
+      const p = cellCenter(baseR + dr, baseC + dc);
+      sx += p.x;
+      sy += p.y;
+    }
+    return { x: sx / cells.length, y: sy / cells.length };
+  }
+
+  function rebuildGridFromModules() {
+    state.grid = Array.from({ length: 4 }, () => Array(4).fill(null));
+    for (const m of state.modules) {
+      for (const [r, c] of getModuleCells(m)) {
+        if (r >= 0 && r < 4 && c >= 0 && c < 4) {
+          state.grid[r][c] = m;
+        }
+      }
+    }
+  }
+
+  function isModuleFrozen(mod) {
+    for (const [r, c] of getModuleCells(mod)) {
+      if (state.frozenCells[r] && state.frozenCells[r][c] > 0) return true;
+    }
+    return false;
+  }
+
+  function initRun() {
+    state.phase = "prepare";
+    state.wave = 1;
+    state.gold = CONFIG.economy.startGold;
+    state.buyCount = 0;
+    state.pityCounter = 0;
+    state.score = 0;
+    state.maxHp = CONFIG.baseShieldHp;
+    state.hp = state.maxHp;
+    state.reviveUsed = false;
+    state.cornersUnlocked = false;
+    state.supplyUsedWave = 0;
+    state.augments = Object.create(null);
+    state.augmentChoices = [];
+    state.rerollUsedWave = 0;
+    state.hasteBuffTimer = 0;
+    state.hasteBuffBonus = 0;
+    state.dodgeCount = 0;
+    state.rotateCount = 0;
+
+    state.enemies = [];
+    state.projectiles = [];
+    state.lightnings = [];
+    state.railBeams = [];
+    state.plasmaZones = [];
+    state.shockwaves = [];
+    state.cellBombs = [];
+    state.particles = [];
+    state.floatTexts = [];
+    state.spawnQueue = [];
+    state.drag = null;
+    state.shakeTime = 0;
+    state.hitstop = 0;
+
+    state.lockedMask = Array.from({ length: 4 }, (_, r) =>
+      Array.from({ length: 4 }, (__, c) => (r === 3 && (c === 0 || c === 3)))
+    );
+    state.frozenCells = Array.from({ length: 4 }, () => Array(4).fill(0));
+
+    // 开局预置：1门 1x2 磁轨重炮（可单击90°旋转）+ 2座 1x1 脉冲机炮 + 1块 1x1 电池
+    state.modules = [
+      makeModule("railgun", 1, 1, 0, 0),
+      makeModule("pulse", 1, 1, 1, 0),
+      makeModule("pulse", 1, 2, 1, 0),
+      makeModule("battery", 1, 1, 2, 0),
+    ];
+    rebuildGridFromModules();
+    recalcGridSynergy();
+    showToast("单击双格重炮可90°旋转，拖动同级模块二合一升阶！", "#38bdf8", 3.8);
+    MiniBridge.gameplayStart();
+  }
+
+  // ============================================================================
+  // 6. 异形空间寻位、华容道挤占互换、90°旋转与肉鸽联动精算
+  // ============================================================================
+  function currentBuyCost() {
+    return Math.min(
+      CONFIG.economy.buyCostCap,
+      CONFIG.economy.baseBuyCost + state.buyCount * CONFIG.economy.buyCostStep
+    );
+  }
+
+  function moduleSellValue(mod) {
+    const cells = CONFIG.modules[mod.type].cells || 1;
+    const sizeFactor = cells === 3 ? 1.55 : (cells === 2 ? 1.3 : 1.0);
+    const countEquiv = Math.pow(2, mod.level - 1);
+    return Math.max(12, Math.round(CONFIG.economy.baseBuyCost * sizeFactor * countEquiv * CONFIG.economy.sellRefundRatio));
+  }
+
+  function recalcGridSynergy() {
+    rebuildGridFromModules();
+    state.synergyLinks = [];
+    for (const m of state.modules) {
+      m.spdBonus = 0;
+      m.critBonus = 0;
+    }
+
+    let emptyUnlocked = 0;
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        if (!state.lockedMask[r][c] && !state.grid[r][c]) emptyUnlocked += 1;
+      }
+    }
+    state.emptyUnlockedCount = emptyUnlocked;
+
+    const dirs = augCount("wireless_grid") > 0
+      ? [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [-1, 1], [1, -1], [1, 1]]
+      : [[-1, 0], [1, 0], [0, -1], [0, 1]];
+
+    for (const src of state.modules) {
+      const scfg = CONFIG.modules[src.type];
+      if (!scfg.isSupport) continue;
+      const spdAdd = scfg.spdBonusPerLv * src.level;
+      const critAdd = scfg.critBonusPerLv * src.level;
+      const contactedWeaponCells = new Set();
+
+      for (const [sr, sc] of getModuleCells(src)) {
+        for (const [dr, dc] of dirs) {
+          const nr = sr + dr, nc = sc + dc;
+          if (nr < 0 || nr >= 4 || nc < 0 || nc >= 4) continue;
+          const target = state.grid[nr][nc];
+          if (!target || target.id === src.id || CONFIG.modules[target.type].isSupport) continue;
+          const cellKey = `${target.id}:${nr},${nc}`;
+          if (contactedWeaponCells.has(cellKey)) continue;
+          contactedWeaponCells.add(cellKey);
+
+          // 多格武器若被同一反应堆贴合多个格子，享受递减叠加红利（1格=100%，第2格=+45%）
+          const alreadyFromThisSrc = Array.from(contactedWeaponCells).filter((k) => k.startsWith(`${target.id}:`)).length;
+          const mult = alreadyFromThisSrc === 1 ? 1.0 : 0.45;
+          target.spdBonus = Math.min(2.2, target.spdBonus + spdAdd * mult);
+          target.critBonus = Math.min(0.75, target.critBonus + critAdd * mult);
+          state.synergyLinks.push({ r1: sr, c1: sc, r2: nr, c2: nc, lv: src.level });
+        }
+      }
+    }
+
+    const emptyDmgMult = 1 + augCount("empty_power") * 0.15 * state.emptyUnlockedCount;
+    const globalHaste = state.hasteBuffTimer > 0 ? state.hasteBuffBonus : 0;
+
+    let totalDps = 0;
+    for (const m of state.modules) {
+      const cfg = CONFIG.modules[m.type];
+      if (cfg.isSupport) continue;
+      if (isModuleFrozen(m)) continue;
+      const idx = Math.min(3, m.level - 1);
+      const rawAtk = cfg.atk[idx] * emptyDmgMult;
+      const effSpd = cfg.spd[idx] * (1 + m.spdBonus + globalHaste);
+      const effCrit = Math.min(0.9, cfg.crit + m.critBonus);
+      const mit = CONFIG.armorK / (CONFIG.armorK + 22);
+      const singleExp = rawAtk * mit * (1 + effCrit * (cfg.critMult - 1));
+      let multiFactor = 1;
+      if (m.type === "pulse") multiFactor = 1 + augCount("split_shot") * 1.1;
+      else if (m.type === "prism") multiFactor = 1 + (1 + m.level) * 0.35 + augCount("frost_nova") * 0.3;
+      else if (m.type === "railgun") multiFactor = 2.1 + augCount("plasma_rail") * 0.55;
+      totalDps += singleExp * effSpd * multiFactor;
+    }
+    state.totalExpectedDps = Math.round(totalDps);
+  }
+
+  function canFitOnBoard(type, r, c, rot, ignoreIds = null, customOcc = null) {
+    for (const [dr, dc] of getShapeOffsets(type, rot)) {
+      const nr = r + dr, nc = c + dc;
+      if (nr < 0 || nr >= 4 || nc < 0 || nc >= 4) return false;
+      if (state.lockedMask[nr][nc]) return false;
+      if (customOcc) {
+        if (customOcc[nr][nc]) return false;
+      } else {
+        const occ = state.grid[nr][nc];
+        if (occ && (!ignoreIds || !ignoreIds.has(occ.id))) return false;
+      }
+    }
+    return true;
+  }
+
+  function findEmptyPlacementForType(type) {
+    const rots = type === "reactor" ? [0, 1, 2, 3] : (type === "railgun" ? [0, 1] : [0]);
+    const candidates = [];
+    for (const rot of rots) {
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          if (canFitOnBoard(type, r, c, rot)) {
+            candidates.push({ r, c, rot });
+          }
+        }
+      }
+    }
+    if (!candidates.length) return null;
+    return candidates[Math.floor(Math.random() * candidates.length)];
+  }
+
+  // 华容道智能挤占求解器：将 movingMod 放入 (targetR, targetC, targetRot)，被覆盖的旧模块自动滑入腾出的空位
+  function planMoveOrSwap(movingMod, targetR, targetC, targetRot) {
+    const newCells = getModuleCells(movingMod, targetR, targetC, targetRot);
+    for (const [r, c] of newCells) {
+      if (r < 0 || r >= 4 || c < 0 || c >= 4 || state.lockedMask[r][c]) return null;
+    }
+    if (targetR === movingMod.r && targetC === movingMod.c && targetRot === movingMod.rot) {
+      return { noop: true };
+    }
+
+    const displacedMap = new Map();
+    for (const [r, c] of newCells) {
+      const occ = state.grid[r][c];
+      if (occ && occ.id !== movingMod.id) displacedMap.set(occ.id, occ);
+    }
+    const displaced = Array.from(displacedMap.values()).sort(
+      (a, b) => CONFIG.modules[b.type].cells - CONFIG.modules[a.type].cells
+    );
+
+    const ignoreIds = new Set([movingMod.id, ...displaced.map((m) => m.id)]);
+    const occ = Array.from({ length: 4 }, (_, r) =>
+      Array.from({ length: 4 }, (__, c) => {
+        if (state.lockedMask[r][c]) return true;
+        const m = state.grid[r][c];
+        return Boolean(m && !ignoreIds.has(m.id));
+      })
+    );
+    for (const [r, c] of newCells) occ[r][c] = true;
+
+    const oldCells = getModuleCells(movingMod);
+    const anchorOrder = [];
+    const seen = new Set();
+    for (const [r, c] of oldCells) {
+      const k = `${r},${c}`;
+      if (!seen.has(k)) { seen.add(k); anchorOrder.push([r, c]); }
+    }
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const k = `${r},${c}`;
+        if (!seen.has(k)) { seen.add(k); anchorOrder.push([r, c]); }
+      }
+    }
+
+    const placements = [];
+    function backtrack(idx) {
+      if (idx >= displaced.length) return true;
+      const dm = displaced[idx];
+      const rotList = dm.type === "reactor"
+        ? [dm.rot, (dm.rot + 1) % 4, (dm.rot + 2) % 4, (dm.rot + 3) % 4]
+        : (dm.type === "railgun" ? [dm.rot, (dm.rot + 1) % 2] : [0]);
+
+      for (const rot of rotList) {
+        for (const [ar, ac] of anchorOrder) {
+          if (!canFitOnBoard(dm.type, ar, ac, rot, null, occ)) continue;
+          const cells = getModuleCells(dm, ar, ac, rot);
+          for (const [cr, cc] of cells) occ[cr][cc] = true;
+          placements.push({ mod: dm, r: ar, c: ac, rot });
+          if (backtrack(idx + 1)) return true;
+          placements.pop();
+          for (const [cr, cc] of cells) occ[cr][cc] = false;
+        }
+      }
+      return false;
+    }
+
+    if (!backtrack(0)) return null;
+    return { noop: false, targetR, targetC, targetRot, placements };
+  }
+
+  function applyMovePlan(movingMod, plan) {
+    const prevCells = getModuleCells(movingMod);
+    movingMod.r = plan.targetR;
+    movingMod.c = plan.targetC;
+    movingMod.rot = plan.targetRot;
+    for (const p of plan.placements) {
+      p.mod.r = p.r;
+      p.mod.c = p.c;
+      p.mod.rot = p.rot;
+    }
+    rebuildGridFromModules();
+    checkCombatTacticalMove(prevCells);
+    recalcGridSynergy();
+  }
+
+  function rotateModuleTap(mod) {
+    if (mod.type !== "railgun" && mod.type !== "reactor") {
+      const cfg = CONFIG.modules[mod.type];
+      if (cfg.isSupport) {
+        showToast(`${cfg.name} Lv.${mod.level}：为相邻武器提供超频加速与暴击`, "#fbbf24", 1.6);
+      } else {
+        const idx = Math.min(3, mod.level - 1);
+        showToast(`${cfg.name} Lv.${mod.level} · 攻速加成 +${Math.round(mod.spdBonus * 100)}%`, cfg.color, 1.6);
+      }
+      return false;
+    }
+
+    const nextRot = mod.type === "railgun" ? ((mod.rot + 1) % 2) : ((mod.rot + 1) % 4);
+    const offsetsToTry = [
+      [0, 0], [0, -1], [-1, 0], [0, 1], [1, 0],
+      [-1, -1], [-1, 1], [1, -1], [1, 1],
+    ];
+
+    // 优先寻找无需挤占其他模块的纯净旋转锚点，其次允许智能微移挤占相邻单格件
+    let fallbackPlan = null;
+    const selfSet = new Set([mod.id]);
+    for (const [dr, dc] of offsetsToTry) {
+      const nr = mod.r + dr, nc = mod.c + dc;
+      if (canFitOnBoard(mod.type, nr, nc, nextRot, selfSet)) {
+        const plan = { noop: false, targetR: nr, targetC: nc, targetRot: nextRot, placements: [] };
+        applyMovePlan(mod, plan);
+        state.rotateCount += 1;
+        Sfx.rotate();
+        const vc = moduleVisualCenter(mod);
+        spawnParticles(vc.x, vc.y, CONFIG.modules[mod.type].color, 10, 90);
+        addFloatText(vc.x, vc.y - 14, "↻ 旋转 90°", "#6ee7b7", 1.0);
+        return true;
+      }
+      if (!fallbackPlan) {
+        const swapPlan = planMoveOrSwap(mod, nr, nc, nextRot);
+        if (swapPlan && !swapPlan.noop) fallbackPlan = swapPlan;
+      }
+    }
+
+    if (fallbackPlan) {
+      applyMovePlan(mod, fallbackPlan);
+      state.rotateCount += 1;
+      Sfx.rotate();
+      const vc = moduleVisualCenter(mod);
+      spawnParticles(vc.x, vc.y, CONFIG.modules[mod.type].color, 10, 90);
+      addFloatText(vc.x, vc.y - 14, "↻ 腾挪旋转!", "#6ee7b7", 1.0);
+      return true;
+    }
+
+    showToast("周围被卡死无法旋转，请先合并或留出空位", "#fbbf24", 1.6);
+    return false;
+  }
+
+  function triggerCombatHaste(sec, bonusPct, labelText) {
+    state.hasteBuffTimer = Math.max(state.hasteBuffTimer, sec);
+    state.hasteBuffBonus = Math.max(state.hasteBuffBonus, bonusPct);
+    recalcGridSynergy();
+    if (labelText) showToast(labelText, "#38bdf8", 1.9);
+  }
+
+  function checkCombatTacticalMove(vacatedCells) {
+    if (state.phase !== "combat") return;
+    let dodgedBomb = false;
+    for (const b of state.cellBombs) {
+      if (b.dodged) continue;
+      for (const [vr, vc] of vacatedCells) {
+        if (b.r === vr && b.c === vc && (!state.grid[b.r][b.c] || CONFIG.modules[state.grid[b.r][b.c].type].isSupport)) {
+          b.dodged = true;
+          dodgedBomb = true;
+        }
+      }
+    }
+
+    const furyStacks = augCount("dodge_fury");
+    if (dodgedBomb) {
+      state.dodgeCount += 1;
+      state.gold += 10;
+      const haste = 0.35 + furyStacks * 0.55;
+      Sfx.dodge();
+      const p = cellCenter(vacatedCells[0][0], vacatedCells[0][1]);
+      spawnParticles(p.x, p.y, "#38bdf8", 18, 130);
+      addFloatText(p.x, p.y - 16, `⚡完美闪避 +10金币!`, "#38bdf8", 1.18);
+      triggerCombatHaste(2.6, haste, `⚡ 完美闪避砸格弹！全场狂暴攻速 +${Math.round(haste * 100)}%`);
+    } else if (furyStacks > 0) {
+      const haste = furyStacks * 0.55;
+      triggerCombatHaste(2.6, haste, `⚡ 机动变阵触发！全场攻速 +${Math.round(haste * 100)}%`);
+    }
+  }
+
+  function rollShopModuleLevel() {
+    state.pityCounter += 1;
+    const p = CONFIG.lootPity;
+    let chance = p.baseRate;
+    if (state.pityCounter >= p.hardPity) {
+      chance = 1.0;
+    } else if (state.pityCounter >= p.softStart) {
+      chance = Math.min(1.0, p.baseRate + (state.pityCounter - p.softStart + 1) * p.softStep);
+    }
+    if (Math.random() < chance) {
+      state.pityCounter = 0;
+      return 2;
+    }
+    return 1;
+  }
+
+  function rollSmartShopOffer() {
+    const fitReactor = (state.wave >= 2 || state.buyCount >= 2) ? findEmptyPlacementForType("reactor") : null;
+    const fitRail = findEmptyPlacementForType("railgun");
+    const fitSingle = findEmptyPlacementForType("pulse");
+    if (!fitSingle) return null;
+
+    const r = Math.random();
+    if (fitReactor && r < 0.13) return { type: "reactor", place: fitReactor };
+    if (fitRail && r < (fitReactor ? 0.36 : 0.25)) return { type: "railgun", place: fitRail };
+
+    const r2 = Math.random();
+    const singleType = r2 < 0.40 ? "pulse" : (r2 < 0.74 ? "prism" : "battery");
+    return { type: singleType, place: findEmptyPlacementForType(singleType) || fitSingle };
+  }
+
+  function spawnParticles(x, y, color, count = 10, speed = 95) {
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = (0.35 + Math.random() * 0.75) * speed;
+      state.particles.push({
+        x, y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        life: 0.28 + Math.random() * 0.25,
+        maxLife: 0.5,
+        size: 2 + Math.random() * 2.8,
+        color,
+      });
+    }
+  }
+
+  function addFloatText(x, y, text, color = "#f8fafc", scale = 1) {
+    state.floatTexts.push({ x, y, text, color, scale, life: 0.7, maxLife: 0.7 });
+  }
+
+  function buyModuleAction() {
+    if (state.phase === "gameover" || state.phase === "victory" || state.phase === "augment") return;
+    const cost = currentBuyCost();
+    if (state.gold < cost) {
+      showToast(`金币不足（需 ${cost} 金币）`, "#fb7185", 1.4);
+      return;
+    }
+    const offer = rollSmartShopOffer();
+    if (!offer || !offer.place) {
+      showToast("背包已满！先拖动同级模块二合一或解锁底角封印格", "#fbbf24", 1.8);
+      return;
+    }
+
+    state.gold -= cost;
+    state.buyCount += 1;
+    const lv = rollShopModuleLevel();
+    const mod = makeModule(offer.type, lv, offer.place.r, offer.place.c, offer.place.rot);
+    state.modules.push(mod);
+    recalcGridSynergy();
+
+    const pos = moduleVisualCenter(mod);
+    const cfg = CONFIG.modules[mod.type];
+    Sfx.buy();
+    spawnParticles(pos.x, pos.y, lv === 2 ? "#fbbf24" : cfg.color, lv === 2 ? 20 : 12, 115);
+    if (lv === 2) {
+      addFloatText(pos.x, pos.y - 16, `暴击 Lv.2 ${cfg.short}!`, "#fbbf24", 1.18);
+      showToast(`🎉 保底爆发！直出 Lv.2 ${cfg.name} (${cfg.shapeLabel})`, "#fbbf24", 2.1);
+    } else if (cfg.cells > 1) {
+      addFloatText(pos.x, pos.y - 14, `异形 ${cfg.short}!`, cfg.color, 1.08);
+      showToast(`✨ 获得异形模块【${cfg.name}】，单击它可 90° 旋转方向！`, cfg.color, 2.2);
+    }
+  }
+
+  function handleMergeEffects(upgradedMod) {
+    state.hitstop = 0.028;
+    const p = moduleVisualCenter(upgradedMod);
+    const cfg = CONFIG.modules[upgradedMod.type];
+    Sfx.merge(upgradedMod.level);
+    spawnParticles(p.x, p.y, cfg.color, 24, 140);
+    addFloatText(p.x, p.y - 16, `Lv.${upgradedMod.level} ${cfg.short}!`, "#fde047", 1.22);
+
+    const divStacks = augCount("merge_dividend");
+    if (divStacks > 0) {
+      const refund = 18 * divStacks;
+      state.gold += refund;
+      addFloatText(p.x, p.y + 8, `复利 +${refund}◆`, "#fbbf24", 1.0);
+      if (Math.random() < 0.45) {
+        const slot = findEmptyPlacementForType("battery");
+        if (slot) {
+          const freeBat = makeModule("battery", 1, slot.r, slot.c, 0);
+          state.modules.push(freeBat);
+          const bp = cellCenter(slot.r, slot.c);
+          spawnParticles(bp.x, bp.y, "#fbbf24", 14, 95);
+          addFloatText(bp.x, bp.y - 10, "免费电池!", "#fbbf24", 0.95);
+        }
+      }
+    }
+  }
+
+  // ============================================================================
+  // 7. 肉鸽三选一词条系统 & IAA 商业化激励钩子
+  // ============================================================================
+  function rollAugmentChoices() {
+    const pool = CONFIG.augments.filter((a) => augCount(a.id) < a.maxStack);
+    const shuffled = pool.slice();
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    state.augmentChoices = shuffled.slice(0, 3);
+  }
+
+  function pickAugment(index) {
+    if (state.phase !== "augment") return;
+    const aug = state.augmentChoices[index];
+    if (!aug) return;
+
+    state.augments[aug.id] = augCount(aug.id) + 1;
+    Sfx.augmentPick();
+
+    if (aug.id === "reactive_shield") {
+      state.maxHp += 350;
+      state.hp = Math.min(state.maxHp, state.hp + 350);
+    } else if (aug.id === "plasma_rail") {
+      const hasRail = state.modules.some((m) => m.type === "railgun");
+      if (!hasRail) {
+        const place = findEmptyPlacementForType("railgun");
+        if (place) {
+          state.modules.push(makeModule("railgun", 1, place.r, place.c, place.rot));
+        } else {
+          state.gold += 35;
+        }
+      }
+    } else if (aug.id === "wireless_grid") {
+      const place = findEmptyPlacementForType("battery");
+      if (place) {
+        state.modules.push(makeModule("battery", 1, place.r, place.c, 0));
+      }
+    }
+
+    recalcGridSynergy();
+    state.phase = "prepare";
+    spawnParticles(L.W * 0.5, L.H * 0.45, aug.color, 28, 155);
+    showToast(`⚡ 已装载改装【${aug.name}】！整理背包迎接第 ${state.wave} 波`, aug.color, 2.8);
+  }
+
+  function rerollAugmentsViaAd() {
+    if (state.phase !== "augment" || state.rerollUsedWave === state.wave) return;
+    MiniBridge.rewardAd("刷新三选一战术改装词条", () => {
+      state.rerollUsedWave = state.wave;
+      rollAugmentChoices();
+      Sfx.merge(2);
+    });
+  }
+
+  function unlockCornersViaAd() {
+    if (state.cornersUnlocked) return;
+    MiniBridge.rewardAd("解锁2个封印扩容格", () => {
+      state.cornersUnlocked = true;
+      state.lockedMask[3][0] = false;
+      state.lockedMask[3][3] = false;
+      recalcGridSynergy();
+      [cellCenter(3, 0), cellCenter(3, 3)].forEach((p) => {
+        spawnParticles(p.x, p.y, "#fbbf24", 22, 130);
+        addFloatText(p.x, p.y - 10, "已扩容!", "#fbbf24", 1.15);
+      });
+      Sfx.merge(3);
+      showToast("已永久解锁底角 2 个战术扩容格（16格全开）！", "#fbbf24", 2.4);
+    });
+  }
+
+  function supplyDropViaAd() {
+    if (state.supplyUsedWave === state.wave) return;
+    MiniBridge.rewardAd("呼叫异形超频空投箱", () => {
+      state.supplyUsedWave = state.wave;
+      const fitReactor = findEmptyPlacementForType("reactor");
+      const fitRail = findEmptyPlacementForType("railgun");
+      const fitSingle = findEmptyPlacementForType("pulse");
+
+      if (fitReactor && Math.random() < 0.55) {
+        const mod = makeModule("reactor", 1, fitReactor.r, fitReactor.c, fitReactor.rot);
+        state.modules.push(mod);
+        recalcGridSynergy();
+        const p = moduleVisualCenter(mod);
+        spawnParticles(p.x, p.y, "#f59e0b", 26, 145);
+        addFloatText(p.x, p.y - 14, "空投 L超频核!", "#fde047", 1.2);
+        state.gold += 20;
+        showToast("🎁 空投抵达：获得稀有 3格【L型超频核】+ 20金币！", "#f59e0b", 2.6);
+      } else if (fitRail) {
+        const mod = makeModule("railgun", 2, fitRail.r, fitRail.c, fitRail.rot);
+        state.modules.push(mod);
+        recalcGridSynergy();
+        const p = moduleVisualCenter(mod);
+        spawnParticles(p.x, p.y, "#10b981", 26, 145);
+        addFloatText(p.x, p.y - 14, "空投 Lv.2 磁轨!", "#6ee7b7", 1.2);
+        state.gold += 20;
+        showToast("🎁 空投抵达：获得 Lv.2【磁轨重炮】+ 20金币！", "#10b981", 2.6);
+      } else if (fitSingle) {
+        const mod = makeModule("prism", 2, fitSingle.r, fitSingle.c, 0);
+        state.modules.push(mod);
+        recalcGridSynergy();
+        const p = moduleVisualCenter(mod);
+        spawnParticles(p.x, p.y, "#e879f9", 24, 140);
+        addFloatText(p.x, p.y - 14, "空投 Lv.2!", "#fde047", 1.2);
+        state.gold += 25;
+        showToast("🎁 空投抵达：获得 Lv.2 电弧棱镜 + 25金币！", "#34d399", 2.4);
+      } else {
+        state.gold += 75;
+        showToast("🎁 背包已满，空投自动折算为 +75 应急金币！", "#34d399", 2.4);
+      }
+      Sfx.merge(2);
+    });
+  }
+
+  function reviveViaAd() {
+    if (state.reviveUsed || state.phase !== "gameover") return;
+    MiniBridge.rewardAd("释放EMP清场并重整护盾", () => {
+      state.reviveUsed = true;
+      state.hp = Math.round(state.maxHp * 0.70);
+      state.enemies = [];
+      state.projectiles = [];
+      state.cellBombs = [];
+      state.plasmaZones = [];
+      state.spawnQueue = [];
+      state.frozenCells = Array.from({ length: 4 }, () => Array(4).fill(0));
+      state.phase = "prepare";
+      state.shakeTime = 0.25;
+      state.shakeMag = 6;
+      recalcGridSynergy();
+      spawnParticles(L.shield.x + L.shield.w * 0.5, L.shield.y - 30, "#22d3ee", 36, 180);
+      Sfx.waveWin();
+      showToast("⚡ EMP 清场完成！可旋转异形重炮调优阵型再战本波", "#22d3ee", 3.0);
+      MiniBridge.gameplayStart();
+    });
+  }
+
+  // ============================================================================
+  // 8. 波次刷怪、敌方砸背包格预警与实时战斗循环
+  // ============================================================================
+  function startWave() {
+    if (state.phase !== "prepare") return;
+    const waveDef = CONFIG.waves[state.wave - 1];
+    const queue = [];
+    for (const [etype, count] of waveDef.list) {
+      for (let i = 0; i < count; i++) queue.push(etype);
+    }
+    const normals = queue.filter((k) => k !== "boss" && k !== "miniboss");
+    const bosses = queue.filter((k) => k === "boss" || k === "miniboss");
+    for (let i = normals.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [normals[i], normals[j]] = [normals[j], normals[i]];
+    }
+    state.spawnQueue = normals.concat(bosses);
+    state.spawnInterval = waveDef.spawnInterval;
+    state.spawnTimer = 0.1;
+    state.bombTimer = state.wave >= 2 ? 1.5 : 999;
+    state.cellBombs = [];
+    state.plasmaZones = [];
+    state.phase = "combat";
+    Sfx.buy();
+    if (state.wave === 2) {
+      showToast("⚠️ 小心！本波起敌人会投掷冰封弹砸背包格，拖动炮塔即可闪避超频！", "#fb7185", 3.2);
+    }
+  }
+
+  function spawnEnemy(kind) {
+    const cfg = CONFIG.enemies[kind];
+    const waveScale = 1 + (state.wave - 1) * 0.13;
+    const hp = (kind === "boss" || kind === "miniboss") ? cfg.hp : Math.round(cfg.hp * waveScale);
+    const u = kind === "boss" ? 0.5 : (0.1 + Math.random() * 0.8);
+    state.enemies.push({
+      id: uidCounter++,
+      kind,
+      u,
+      prog: 0,
+      hp,
+      maxHp: hp,
+      atk: cfg.atk,
+      def: cfg.def,
+      spd: cfg.spd,
+      moveSpd: cfg.moveSpd,
+      radius: cfg.radius,
+      gold: cfg.gold,
+      score: cfg.score,
+      color: cfg.color,
+      isBoss: Boolean(cfg.isBoss),
+      atkTimer: 1 / cfg.spd,
+      slowTimer: 0,
+      slowStrength: 0.28,
+      hitFlash: 0,
+    });
+  }
+
+  function launchEnemyCellBomb() {
+    if (!state.enemies.length && !state.spawnQueue.length) return;
+    const candidates = [];
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const m = state.grid[r][c];
+        if (!m || CONFIG.modules[m.type].isSupport) continue;
+        if (state.frozenCells[r][c] > 0) continue;
+        if (state.cellBombs.some((b) => b.r === r && b.c === c)) continue;
+        candidates.push([r, c]);
+      }
+    }
+    if (!candidates.length) return;
+
+    const count = (state.wave >= 7 && candidates.length >= 3 && Math.random() < 0.45) ? 2 : 1;
+    const caster = state.enemies.find((e) => e.isBoss && !e.dead) || state.enemies[0] || null;
+    const cp = caster
+      ? enemyPos(caster)
+      : { x: L.lane.x + (0.2 + Math.random() * 0.6) * L.lane.w, y: L.lane.y + 18 };
+
+    for (let n = 0; n < count && candidates.length > 0; n++) {
+      const idx = Math.floor(Math.random() * candidates.length);
+      const [tr, tc] = candidates.splice(idx, 1)[0];
+      state.cellBombs.push({
+        id: uidCounter++,
+        r: tr,
+        c: tc,
+        timer: 1.85,
+        maxTimer: 1.85,
+        fromX: cp.x,
+        fromY: cp.y,
+        dodged: false,
+      });
+    }
+    Sfx.warnPing();
+  }
+
+  function calcHyperbolicDamage(rawAtk, def) {
+    const mit = CONFIG.armorK / (CONFIG.armorK + Math.max(0, def));
+    return Math.max(1, rawAtk * mit);
+  }
+
+  function damageEnemy(enemy, rawAtk, isCrit, slowSec = 0, slowPct = 0.28, suppressText = false) {
+    if (enemy.dead) return;
+    const emptyMult = 1 + augCount("empty_power") * 0.15 * state.emptyUnlockedCount;
+    let dmg = calcHyperbolicDamage(rawAtk * emptyMult, enemy.def);
+    if (isCrit) dmg *= 1.75;
+    dmg = Math.max(1, Math.round(dmg));
+    enemy.hp -= dmg;
+    enemy.hitFlash = 0.08;
+    if (slowSec > 0) {
+      enemy.slowTimer = Math.max(enemy.slowTimer, slowSec);
+      enemy.slowStrength = Math.max(enemy.slowStrength || 0.28, slowPct);
+    }
+
+    const ep = enemyPos(enemy);
+    if (!suppressText) {
+      addFloatText(
+        ep.x + (Math.random() - 0.5) * 14,
+        ep.y - enemy.radius - 4,
+        isCrit ? `${dmg}!` : `${dmg}`,
+        isCrit ? "#fde047" : "#f1f5f9",
+        isCrit ? 1.16 : 0.9
+      );
+    }
+
+    if (enemy.hp <= 0 && !enemy.dead) {
+      enemy.dead = true;
+      state.gold += enemy.gold;
+      state.score += enemy.score;
+      if (state.score > state.bestScore) {
+        state.bestScore = state.score;
+        MiniBridge.save("best_score", state.bestScore);
+      }
+      spawnParticles(ep.x, ep.y, enemy.color, enemy.isBoss ? 30 : 11, enemy.isBoss ? 165 : 95);
+      Sfx.kill(enemy.isBoss);
+
+      // 肉鸽词条【连锁殉爆】
+      const blastStacks = augCount("chain_blast");
+      if (blastStacks > 0) {
+        const blastDmg = Math.max(18, enemy.maxHp * 0.18 * blastStacks);
+        state.shockwaves.push({ x: ep.x, y: ep.y, maxR: 56, life: 0.24, maxLife: 0.24, color: "#fb7185" });
+        for (const other of state.enemies) {
+          if (other.dead || other.id === enemy.id) continue;
+          const dNorm = Math.hypot(other.u - enemy.u, other.prog - enemy.prog);
+          if (dNorm <= 0.28) {
+            damageEnemy(other, blastDmg, false, 0, 0.28, false);
+          }
+        }
+      }
+
+      if (enemy.isBoss) {
+        state.hitstop = 0.045;
+        state.shakeTime = 0.22;
+        state.shakeMag = 5.5;
+        MiniBridge.happytime();
+      }
+    }
+  }
+
+  function selectTarget() {
+    if (!state.enemies.length) return null;
+    if (state.targetMode === "strong") {
+      return state.enemies.reduce((best, e) => (!best || e.hp > best.hp ? e : best), null);
+    }
+    return state.enemies.reduce((best, e) => (!best || e.prog > best.prog ? e : best), null);
+  }
+
+  function fireWeaponModule(m) {
+    const target = selectTarget();
+    if (!target) return;
+
+    const cfg = CONFIG.modules[m.type];
+    const idx = Math.min(3, m.level - 1);
+    const globalHaste = state.hasteBuffTimer > 0 ? state.hasteBuffBonus : 0;
+    const effSpd = cfg.spd[idx] * (1 + m.spdBonus + globalHaste);
+    const effCrit = Math.min(0.9, cfg.crit + m.critBonus);
+    const isCrit = Math.random() < effCrit;
+    const origin = moduleVisualCenter(m);
+    const tpos = enemyPos(target);
+
+    m.cd = 1 / effSpd;
+    m.recoil = 1;
+
+    if (m.type === "pulse") {
+      Sfx.shootPulse();
+      const baseSpd = L.mode === "landscape" ? 700 : 560;
+      state.projectiles.push({
+        x: origin.x,
+        y: origin.y - 10,
+        tx: tpos.x,
+        ty: tpos.y,
+        targetId: target.id,
+        speed: baseSpd,
+        rawAtk: cfg.atk[idx],
+        isCrit,
+        color: isCrit ? "#fde047" : cfg.color,
+      });
+
+      const splitStacks = augCount("split_shot");
+      if (splitStacks > 0) {
+        const extraPairs = splitStacks;
+        for (let s = 1; s <= extraPairs; s++) {
+          for (const dir of [-1, 1]) {
+            const altEnemy = state.enemies[Math.floor(Math.random() * state.enemies.length)] || target;
+            const ap = enemyPos(altEnemy);
+            state.projectiles.push({
+              x: origin.x + dir * 6 * s,
+              y: origin.y - 8,
+              tx: Math.max(L.lane.x + 12, Math.min(L.lane.x + L.lane.w - 12, ap.x + dir * 22 * s)),
+              ty: ap.y,
+              targetId: altEnemy.id,
+              speed: baseSpd * 0.96,
+              rawAtk: cfg.atk[idx] * 0.55,
+              isCrit,
+              color: "#67e8f9",
+            });
+          }
+        }
+      }
+    } else if (m.type === "prism") {
+      Sfx.shootPrism();
+      damageEnemy(target, cfg.atk[idx], isCrit, cfg.slowSec, cfg.slowPct);
+
+      // 肉鸽词条【极寒新星】
+      const novaStacks = augCount("frost_nova");
+      if (novaStacks > 0 && (isCrit || Math.random() < 0.35)) {
+        state.shockwaves.push({ x: tpos.x, y: tpos.y, maxR: 52, life: 0.25, maxLife: 0.25, color: "#67e8f9" });
+        for (const cand of state.enemies) {
+          if (cand.dead) continue;
+          if (Math.hypot(cand.u - target.u, cand.prog - target.prog) <= 0.27) {
+            damageEnemy(cand, cfg.atk[idx] * 0.55 * novaStacks, false, 2.0, 0.55);
+          }
+        }
+      }
+
+      const chainPoints = [{ x: origin.x, y: origin.y - 10 }, { x: tpos.x, y: tpos.y }];
+      const maxChains = 1 + m.level;
+      let lastNode = target;
+      const visited = new Set([target.id]);
+
+      for (let k = 0; k < maxChains; k++) {
+        let nearest = null;
+        let bestDist = cfg.chainRangeNorm;
+        for (const cand of state.enemies) {
+          if (cand.dead || visited.has(cand.id)) continue;
+          const d = Math.hypot(cand.u - lastNode.u, cand.prog - lastNode.prog);
+          if (d <= bestDist) {
+            bestDist = d;
+            nearest = cand;
+          }
+        }
+        if (!nearest) break;
+        visited.add(nearest.id);
+        damageEnemy(nearest, cfg.atk[idx] * cfg.chainRatio, isCrit, cfg.slowSec, cfg.slowPct);
+        const np = enemyPos(nearest);
+        chainPoints.push({ x: np.x, y: np.y });
+        lastNode = nearest;
+      }
+      state.lightnings.push({ pts: chainPoints, life: 0.14, maxLife: 0.14, isCrit });
+    } else if (m.type === "railgun") {
+      // 1x2 磁轨重炮：贯穿整条通道直线上的全部敌人！
+      Sfx.shootRail();
+      const plasmaStacks = augCount("plasma_rail");
+      const halfWidthNorm = cfg.pierceWidthNorm * (plasmaStacks > 0 ? 1.75 : 1.0);
+      const beamX = L.lane.x + target.u * L.lane.w;
+
+      for (const cand of state.enemies) {
+        if (cand.dead) continue;
+        if (Math.abs(cand.u - target.u) <= halfWidthNorm + cand.radius / L.lane.w) {
+          damageEnemy(cand, cfg.atk[idx], isCrit, 0.35, 0.35);
+        }
+      }
+
+      state.railBeams.push({
+        fromX: origin.x,
+        fromY: origin.y - 12,
+        laneX: beamX,
+        width: plasmaStacks > 0 ? 15 : 8,
+        life: 0.22,
+        maxLife: 0.22,
+        isCrit,
+      });
+      state.shakeTime = Math.max(state.shakeTime, 0.08);
+      state.shakeMag = Math.max(state.shakeMag, 2.2);
+
+      if (plasmaStacks > 0) {
+        state.plasmaZones.push({
+          u: target.u,
+          widthNorm: halfWidthNorm,
+          dps: cfg.atk[idx] * 0.42 * plasmaStacks,
+          tickTimer: 0.25,
+          life: 2.0,
+          maxLife: 2.0,
+        });
+      }
+    }
+  }
+
+  function updateCombat(simDt) {
+    if (state.hasteBuffTimer > 0) {
+      state.hasteBuffTimer = Math.max(0, state.hasteBuffTimer - simDt);
+      if (state.hasteBuffTimer <= 0) {
+        state.hasteBuffBonus = 0;
+        recalcGridSynergy();
+      }
+    }
+
+    let thawedAny = false;
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        if (state.frozenCells[r][c] > 0) {
+          state.frozenCells[r][c] = Math.max(0, state.frozenCells[r][c] - simDt);
+          if (state.frozenCells[r][c] === 0) thawedAny = true;
+        }
+      }
+    }
+    if (thawedAny) recalcGridSynergy();
+
+    if (state.spawnQueue.length > 0) {
+      state.spawnTimer -= simDt;
+      if (state.spawnTimer <= 0) {
+        spawnEnemy(state.spawnQueue.shift());
+        state.spawnTimer = state.spawnInterval;
+      }
+    }
+
+    // 敌方周期投掷冰封砸格弹（Wave 2+ 全战斗阶段稳定读秒，秒怪流同样要走位应对）
+    const waveDef = CONFIG.waves[state.wave - 1];
+    if (state.wave >= 2 && (state.enemies.length > 0 || state.spawnQueue.length > 0)) {
+      state.bombTimer -= simDt;
+      if (state.bombTimer <= 0) {
+        launchEnemyCellBomb();
+        state.bombTimer = waveDef.bombCd;
+      }
+    }
+
+    for (let i = state.cellBombs.length - 1; i >= 0; i--) {
+      const b = state.cellBombs[i];
+      b.timer -= simDt;
+      if (b.timer <= 0) {
+        const p = cellCenter(b.r, b.c);
+        const hitMod = state.grid[b.r][b.c];
+        if (!hitMod || CONFIG.modules[hitMod.type].isSupport) {
+          if (!b.dodged) {
+            state.dodgeCount += 1;
+            state.gold += 10;
+            const haste = 0.35 + augCount("dodge_fury") * 0.55;
+            Sfx.dodge();
+            addFloatText(p.x, p.y - 14, "⚡落空闪避 +10◆", "#38bdf8", 1.1);
+            triggerCombatHaste(2.5, haste, `⚡ 冰封弹落空！全场狂暴攻速 +${Math.round(haste * 100)}%`);
+          }
+          spawnParticles(p.x, p.y, "#38bdf8", 12, 90);
+        } else {
+          state.frozenCells[b.r][b.c] = 3.5;
+          recalcGridSynergy();
+          Sfx.freezeHit();
+          spawnParticles(p.x, p.y, "#67e8f9", 18, 115);
+          addFloatText(p.x, p.y - 14, "❄️ 冰封 3.5s!", "#67e8f9", 1.12);
+          showToast("❄️ 炮塔被冰封瘫痪！将它拖到其他空位可立即解冻恢复开火！", "#67e8f9", 2.4);
+        }
+        state.cellBombs.splice(i, 1);
+      }
+    }
+
+    // 等离子灼烧带持续伤害
+    for (let i = state.plasmaZones.length - 1; i >= 0; i--) {
+      const pz = state.plasmaZones[i];
+      pz.life -= simDt;
+      pz.tickTimer -= simDt;
+      if (pz.tickTimer <= 0) {
+        pz.tickTimer += 0.35;
+        for (const e of state.enemies) {
+          if (e.dead) continue;
+          if (Math.abs(e.u - pz.u) <= pz.widthNorm + 0.04) {
+            damageEnemy(e, pz.dps * 0.35, false, 0, 0.28, true);
+          }
+        }
+      }
+      if (pz.life <= 0) state.plasmaZones.splice(i, 1);
+    }
+
+    // 遍历所有已放置武器模块开火
+    for (const m of state.modules) {
+      const cfg = CONFIG.modules[m.type];
+      if (cfg.isSupport) continue;
+      if (m.recoil > 0) m.recoil = Math.max(0, m.recoil - simDt * 6);
+      if (isModuleFrozen(m)) continue;
+      m.cd -= simDt;
+      if (m.cd <= 0 && state.enemies.length > 0) {
+        fireWeaponModule(m);
+      }
+    }
+
+    for (let i = state.projectiles.length - 1; i >= 0; i--) {
+      const p = state.projectiles[i];
+      const liveTarget = state.enemies.find((e) => e.id === p.targetId && !e.dead);
+      if (liveTarget) {
+        const tp = enemyPos(liveTarget);
+        p.tx = tp.x;
+        p.ty = tp.y;
+      }
+      const dx = p.tx - p.x;
+      const dy = p.ty - p.y;
+      const dist = Math.hypot(dx, dy);
+      const step = p.speed * simDt;
+      if (dist <= step + 6) {
+        if (liveTarget) {
+          damageEnemy(liveTarget, p.rawAtk, p.isCrit, 0);
+        } else if (state.enemies.length) {
+          let fallback = null, bd = 44;
+          for (const e of state.enemies) {
+            if (e.dead) continue;
+            const ep = enemyPos(e);
+            const d = Math.hypot(ep.x - p.tx, ep.y - p.ty);
+            if (d < bd) { bd = d; fallback = e; }
+          }
+          if (fallback) damageEnemy(fallback, p.rawAtk, p.isCrit, 0);
+        }
+        spawnParticles(p.tx, p.ty, p.color, 4, 55);
+        state.projectiles.splice(i, 1);
+      } else {
+        p.x += (dx / dist) * step;
+        p.y += (dy / dist) * step;
+      }
+    }
+
+    for (let i = state.enemies.length - 1; i >= 0; i--) {
+      const e = state.enemies[i];
+      if (e.dead) {
+        state.enemies.splice(i, 1);
+        continue;
+      }
+      if (e.hitFlash > 0) e.hitFlash = Math.max(0, e.hitFlash - simDt);
+      if (e.slowTimer > 0) {
+        e.slowTimer = Math.max(0, e.slowTimer - simDt);
+        if (e.slowTimer === 0) e.slowStrength = 0.28;
+      }
+
+      const slowFactor = e.slowTimer > 0 ? (1 - (e.slowStrength || 0.28)) : 1;
+      if (e.prog < 1) {
+        e.prog = Math.min(1, e.prog + (e.moveSpd / CONFIG.laneMarchDist) * slowFactor * simDt);
+      } else {
+        e.atkTimer -= simDt * slowFactor;
+        if (e.atkTimer <= 0) {
+          e.atkTimer += 1 / e.spd;
+          const shieldDmg = Math.round(calcHyperbolicDamage(e.atk, CONFIG.baseShieldDef));
+          state.hp = Math.max(0, state.hp - shieldDmg);
+          state.shakeTime = 0.12;
+          state.shakeMag = e.isBoss ? 4.8 : 2.4;
+          Sfx.hitBase();
+          const ep = enemyPos(e);
+          spawnParticles(ep.x, L.shield.y, "#fb7185", 6, 75);
+          addFloatText(ep.x, L.shield.y - 6, `-${shieldDmg}`, "#fb7185", 0.95);
+
+          // 肉鸽词条【反震纳米盾】
+          const reactStacks = augCount("reactive_shield");
+          if (reactStacks > 0) {
+            state.shockwaves.push({
+              x: L.shield.x + L.shield.w * 0.5,
+              y: L.shield.y,
+              maxR: 160,
+              life: 0.28,
+              maxLife: 0.28,
+              color: "#34d399",
+            });
+            for (const cand of state.enemies) {
+              if (!cand.dead) damageEnemy(cand, 42 * reactStacks, false, 0.4, 0.35);
+            }
+          }
+
+          if (state.hp <= 0) {
+            state.phase = "gameover";
+            MiniBridge.gameplayStop();
+            return;
+          }
+        }
+      }
+    }
+
+    if (state.spawnQueue.length === 0 && state.enemies.length === 0) {
+      state.projectiles = [];
+      state.cellBombs = [];
+      state.plasmaZones = [];
+      state.hasteBuffTimer = 0;
+      state.hasteBuffBonus = 0;
+      state.frozenCells = Array.from({ length: 4 }, () => Array(4).fill(0));
+
+      const waveBonus = CONFIG.economy.waveClearBonusBase + state.wave * CONFIG.economy.waveClearBonusPerWave;
+      state.gold += waveBonus;
+      state.score += state.wave * 110;
+      if (state.score > state.bestScore) {
+        state.bestScore = state.score;
+        MiniBridge.save("best_score", state.bestScore);
+      }
+      Sfx.waveWin();
+
+      if (state.wave >= CONFIG.maxWaves) {
+        state.bestWave = CONFIG.maxWaves;
+        MiniBridge.save("best_wave", state.bestWave);
+        state.phase = "victory";
+        recalcGridSynergy();
+        MiniBridge.happytime();
+        MiniBridge.gameplayStop();
+        return;
+      }
+
+      state.wave += 1;
+      if (state.wave > state.bestWave) {
+        state.bestWave = state.wave;
+        MiniBridge.save("best_wave", state.bestWave);
+      }
+      const heal = Math.round(state.maxHp * CONFIG.waveRegenPct);
+      state.hp = Math.min(state.maxHp, state.hp + heal);
+      recalcGridSynergy();
+
+      // 波次通关进入「肉鸽三选一战术改装」！
+      rollAugmentChoices();
+      state.phase = "augment";
+      showToast(`第 ${state.wave - 1} 波击退！+${waveBonus}◆ · 请选择 1 项战术质变改装`, "#34d399", 2.8);
+    }
+  }
+
+  function updateEffects(realDt) {
+    if (state.toast.timer > 0) state.toast.timer = Math.max(0, state.toast.timer - realDt);
+    if (state.shakeTime > 0) state.shakeTime = Math.max(0, state.shakeTime - realDt);
+
+    for (let i = state.lightnings.length - 1; i >= 0; i--) {
+      state.lightnings[i].life -= realDt;
+      if (state.lightnings[i].life <= 0) state.lightnings.splice(i, 1);
+    }
+    for (let i = state.railBeams.length - 1; i >= 0; i--) {
+      state.railBeams[i].life -= realDt;
+      if (state.railBeams[i].life <= 0) state.railBeams.splice(i, 1);
+    }
+    for (let i = state.shockwaves.length - 1; i >= 0; i--) {
+      state.shockwaves[i].life -= realDt;
+      if (state.shockwaves[i].life <= 0) state.shockwaves.splice(i, 1);
+    }
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.x += p.vx * realDt;
+      p.y += p.vy * realDt;
+      p.vx *= 0.92;
+      p.vy *= 0.92;
+      p.life -= realDt;
+      if (p.life <= 0) state.particles.splice(i, 1);
+    }
+    for (let i = state.floatTexts.length - 1; i >= 0; i--) {
+      const ft = state.floatTexts[i];
+      ft.y -= 26 * realDt;
+      ft.life -= realDt;
+      if (ft.life <= 0) state.floatTexts.splice(i, 1);
+    }
+  }
+
+  // ============================================================================
+  // 9. 命中检测、多格拖拽锚点映射与单击 90° 旋转交互
+  // ============================================================================
+  function toLogicalPos(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left - viewOffsetX) / viewScale,
+      y: (clientY - rect.top - viewOffsetY) / viewScale,
+    };
+  }
+
+  function inBox(x, y, b) {
+    return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
+  }
+
+  function hitGridCell(x, y) {
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const cx = L.gridX + c * (L.cellSize + L.cellGap);
+        const cy = L.gridY + r * (L.cellSize + L.cellGap);
+        if (x >= cx - 4 && x <= cx + L.cellSize + 4 && y >= cy - 4 && y <= cy + L.cellSize + 4) {
+          return [r, c];
+        }
+      }
+    }
+    return null;
+  }
+
+  function computeDragCandidateAnchor(d) {
+    const cell = hitGridCell(d.x, d.y);
+    if (!cell) return null;
+    const [hr, hc] = cell;
+    const bounds = getShapeBounds(d.mod.type, d.mod.rot);
+    const candR = Math.max(0, Math.min(4 - bounds.rows, hr - d.grabDr));
+    const candC = Math.max(0, Math.min(4 - bounds.cols, hc - d.grabDc));
+    return [candR, candC, hr, hc];
+  }
+
+  function onPointerDown(e) {
+    Sfx.ensure();
+    if (MiniBridge.adPlaying) return;
+    const pt = e.touches ? e.touches[0] : e;
+    const { x, y } = toLogicalPos(pt.clientX, pt.clientY);
+
+    if (state.phase === "augment") {
+      const am = augmentModalRects();
+      for (let i = 0; i < am.cards.length; i++) {
+        if (inBox(x, y, am.cards[i])) {
+          pickAugment(i);
+          return;
+        }
+      }
+      if (state.rerollUsedWave !== state.wave && inBox(x, y, am.reroll)) {
+        rerollAugmentsViaAd();
+      }
+      return;
+    }
+
+    if (state.phase === "gameover") {
+      const m = modalRects();
+      if (!state.reviveUsed && inBox(x, y, m.revive)) {
+        reviveViaAd();
+        return;
+      }
+      if (inBox(x, y, m.retryGameOver)) {
+        initRun();
+        return;
+      }
+      return;
+    }
+    if (state.phase === "victory") {
+      const m = modalRects();
+      if (inBox(x, y, m.retryVictory)) {
+        initRun();
+        return;
+      }
+      return;
+    }
+
+    if (inBox(x, y, L.speedBtn)) {
+      state.speedMult = state.speedMult === 1 ? 2 : 1;
+      Sfx.buy();
+      return;
+    }
+    if (inBox(x, y, L.muteBtn)) {
+      Sfx.userMuted = !Sfx.userMuted;
+      return;
+    }
+
+    const cell = hitGridCell(x, y);
+    if (cell) {
+      const [r, c] = cell;
+      if (state.lockedMask[r][c]) {
+        unlockCornersViaAd();
+        return;
+      }
+      const mod = state.grid[r][c];
+      if (mod) {
+        state.drag = {
+          mod,
+          grabDr: r - mod.r,
+          grabDc: c - mod.c,
+          x,
+          y,
+          startX: x,
+          startY: y,
+          moved: false,
+        };
+      }
+      return;
+    }
+
+    if (inBox(x, y, L.btnBuy)) {
+      buyModuleAction();
+      return;
+    }
+    if (inBox(x, y, L.btnMid)) {
+      if (state.phase === "prepare" && state.supplyUsedWave !== state.wave) {
+        supplyDropViaAd();
+      } else if (!state.cornersUnlocked) {
+        unlockCornersViaAd();
+      } else {
+        state.targetMode = state.targetMode === "front" ? "strong" : "front";
+        Sfx.buy();
+        showToast(state.targetMode === "front" ? "索敌策略：优先拦截最前排敌人" : "索敌策略：优先集火高血量首领/重盾", "#a78bfa", 1.6);
+      }
+      return;
+    }
+    if (inBox(x, y, L.btnFight)) {
+      if (state.phase === "prepare") {
+        startWave();
+      } else if (state.phase === "combat") {
+        state.speedMult = state.speedMult === 1 ? 2 : 1;
+        Sfx.buy();
+      }
+    }
+  }
+
+  function onPointerMove(e) {
+    if (!state.drag) return;
+    const pt = e.touches ? e.touches[0] : e;
+    const { x, y } = toLogicalPos(pt.clientX, pt.clientY);
+    state.drag.x = x;
+    state.drag.y = y;
+    if (Math.hypot(x - state.drag.startX, y - state.drag.startY) > 7) {
+      state.drag.moved = true;
+    }
+  }
+
+  function isOverRecycleDock(x, y) {
+    const z = L.dockZone;
+    return x >= z.x - 10 && x <= z.x + z.w + 10 && y >= z.y - 8 && y <= z.y + z.h + 14;
+  }
+
+  function onPointerUp() {
+    if (!state.drag) return;
+    const d = state.drag;
+    state.drag = null;
+
+    // 单击未拖动：异形模块 90° 原地顺时针旋转！
+    if (!d.moved) {
+      rotateModuleTap(d.mod);
+      return;
+    }
+
+    if (isOverRecycleDock(d.x, d.y)) {
+      const prevCells = getModuleCells(d.mod);
+      const refund = moduleSellValue(d.mod);
+      state.modules = state.modules.filter((m) => m.id !== d.mod.id);
+      state.gold += refund;
+      rebuildGridFromModules();
+      checkCombatTacticalMove(prevCells);
+      recalcGridSynergy();
+      Sfx.sell();
+      addFloatText(d.x, L.dockZone.y - 8, `+${refund}金币`, "#fbbf24", 1.1);
+      return;
+    }
+
+    const cand = computeDragCandidateAnchor(d);
+    if (!cand) return;
+    const [candR, candC, hoverR, hoverC] = cand;
+    if (state.lockedMask[hoverR][hoverC]) {
+      showToast("该格处于封印状态，点击可免费扩容解锁！", "#fbbf24", 1.6);
+      return;
+    }
+
+    // 1. 优先检查二合一升阶（悬停格或目标占地内存在同名同级且未满级模块）
+    const hoverMod = state.grid[hoverR][hoverC];
+    let mergeTarget = (hoverMod && hoverMod.id !== d.mod.id && hoverMod.type === d.mod.type && hoverMod.level === d.mod.level && hoverMod.level < 4)
+      ? hoverMod
+      : null;
+
+    if (!mergeTarget) {
+      for (const [nr, nc] of getModuleCells(d.mod, candR, candC, d.mod.rot)) {
+        const occ = (nr >= 0 && nr < 4 && nc >= 0 && nc < 4) ? state.grid[nr][nc] : null;
+        if (occ && occ.id !== d.mod.id && occ.type === d.mod.type && occ.level === d.mod.level && occ.level < 4) {
+          mergeTarget = occ;
+          break;
+        }
+      }
+    }
+
+    if (mergeTarget) {
+      const prevCells = getModuleCells(d.mod);
+      mergeTarget.level += 1;
+      state.modules = state.modules.filter((m) => m.id !== d.mod.id);
+      rebuildGridFromModules();
+      checkCombatTacticalMove(prevCells);
+      handleMergeEffects(mergeTarget);
+      recalcGridSynergy();
+      return;
+    }
+
+    // 2. 否则执行异形移位或华容道智能互换挤占
+    const plan = planMoveOrSwap(d.mod, candR, candC, d.mod.rot);
+    if (plan && !plan.noop) {
+      applyMovePlan(d.mod, plan);
+      Sfx.buy();
+    } else if (!plan) {
+      showToast("目标位置存在封印格或无法挤占换位", "#fbbf24", 1.4);
+    }
+  }
+
+  canvas.addEventListener("mousedown", onPointerDown);
+  addEventListener("mousemove", onPointerMove);
+  addEventListener("mouseup", onPointerUp);
+  canvas.addEventListener("touchstart", (e) => { e.preventDefault(); onPointerDown(e); }, { passive: false });
+  addEventListener("touchmove", (e) => { if (state.drag) e.preventDefault(); onPointerMove(e); }, { passive: false });
+  addEventListener("touchend", onPointerUp);
+
+  addEventListener("keydown", (e) => {
+    Sfx.ensure();
+    const k = e.key.toLowerCase();
+    if (state.phase === "augment") {
+      if (k === "1") pickAugment(0);
+      else if (k === "2") pickAugment(1);
+      else if (k === "3") pickAugment(2);
+      return;
+    }
+    if (k === "r") initRun();
+    else if (k === "b") buyModuleAction();
+    else if (k === " " && state.phase === "prepare") startWave();
+    else if (k === "m") Sfx.userMuted = !Sfx.userMuted;
+    else if (k === "1") state.speedMult = 1;
+    else if (k === "2") state.speedMult = 2;
+  });
+
+  // ============================================================================
+  // 10. 纯单 Canvas 渲染管线（异形一体装甲底盘 + 三选一卡牌 + 冰封砸格预警）
+  // ============================================================================
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function wrapCanvasText(text, x, y, maxWidth, lineHeight) {
+    const chars = Array.from(text);
+    let line = "";
+    let curY = y;
+    for (let i = 0; i < chars.length; i++) {
+      const testLine = line + chars[i];
+      if (ctx.measureText(testLine).width > maxWidth && line.length > 0) {
+        ctx.fillText(line, x, curY);
+        line = chars[i];
+        curY += lineHeight;
+      } else {
+        line = testLine;
+      }
+    }
+    if (line) ctx.fillText(line, x, curY);
+  }
+
+  // 绘制一体式单格/双格/L型三格模块（支持网格原位绘制与跟随手指悬浮绘制）
+  function drawPolyModule(mod, anchorX, anchorY, alpha = 1) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const cfg = CONFIG.modules[mod.type];
+    const step = L.cellSize + L.cellGap;
+    const cs = L.cellSize;
+    const recoilY = (mod.recoil || 0) * 4.5;
+    ctx.translate(anchorX, anchorY + recoilY);
+
+    const offs = getShapeOffsets(mod.type, mod.rot);
+
+    if (mod.type === "railgun") {
+      const horiz = (mod.rot % 2 === 1);
+      const w = horiz ? (cs * 2 + L.cellGap - 8) : (cs - 8);
+      const h = horiz ? (cs - 8) : (cs * 2 + L.cellGap - 8);
+
+      ctx.fillStyle = "rgba(6, 54, 42, 0.93)";
+      ctx.strokeStyle = cfg.color;
+      ctx.lineWidth = 2.4;
+      roundRect(4, 4, w, h, 11);
+      ctx.fill();
+      ctx.stroke();
+
+      const cx = 4 + w * 0.5;
+      const cy = 4 + h * 0.5;
+      ctx.strokeStyle = "#6ee7b7";
+      ctx.lineWidth = 2.2;
+      if (!horiz) {
+        // 纵向双轨巨炮
+        ctx.fillStyle = "#042f2e";
+        roundRect(cx - 11, 12, 22, h - 22, 5);
+        ctx.fill();
+        ctx.fillStyle = cfg.color;
+        ctx.fillRect(cx - 8, 8, 5, h - 24);
+        ctx.fillRect(cx + 3, 8, 5, h - 24);
+        for (let i = 0; i < mod.level + 1; i++) {
+          const ry = 24 + i * ((h - 46) / Math.max(1, mod.level));
+          ctx.fillStyle = "#fde047";
+          ctx.fillRect(cx - 12, ry, 24, 3);
+        }
+      } else {
+        // 横向双轨巨炮
+        ctx.fillStyle = "#042f2e";
+        roundRect(12, cy - 11, w - 22, 22, 5);
+        ctx.fill();
+        ctx.fillStyle = cfg.color;
+        ctx.fillRect(10, cy - 8, w - 20, 5);
+        ctx.fillRect(10, cy + 3, w - 20, 5);
+        ctx.fillStyle = "#6ee7b7";
+        ctx.fillRect(cx - 5, 4, 10, 12);
+      }
+
+      // 旋转角标与等级
+      ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+      roundRect(7, h - 13, 22, 13, 4);
+      ctx.fill();
+      ctx.fillStyle = "#6ee7b7";
+      ctx.font = "bold 9.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("↻旋", 18, h - 3);
+
+      ctx.fillStyle = mod.level >= 3 ? "#fde047" : "#f8fafc";
+      ctx.font = "bold 10.5px sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillText(`Lv.${mod.level}`, w, h - 3);
+
+      if (mod.spdBonus > 0) {
+        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+        roundRect(6, 6, 36, 13, 4);
+        ctx.fill();
+        ctx.fillStyle = "#fbbf24";
+        ctx.font = "bold 8.5px sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText(`+${Math.round(mod.spdBonus * 100)}%`, 9, 15.5);
+      }
+      ctx.restore();
+      return;
+    }
+
+    if (mod.type === "reactor") {
+      // L型 3格一体连通装甲底盘
+      ctx.fillStyle = "rgba(69, 26, 3, 0.92)";
+      ctx.strokeStyle = cfg.color;
+      for (const [dr, dc] of offs) {
+        const bx = dc * step + 4;
+        const by = dr * step + 4;
+        roundRect(bx, by, cs - 8, cs - 8, 10);
+        ctx.fill();
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+      }
+      // 绘制跨格桥接导管，使3格融为一体L型构件
+      for (let i = 0; i < offs.length; i++) {
+        for (let j = i + 1; j < offs.length; j++) {
+          const [r1, c1] = offs[i];
+          const [r2, c2] = offs[j];
+          if (Math.abs(r1 - r2) + Math.abs(c1 - c2) === 1) {
+            const x1 = c1 * step + cs * 0.5;
+            const y1 = r1 * step + cs * 0.5;
+            const x2 = c2 * step + cs * 0.5;
+            const y2 = r2 * step + cs * 0.5;
+            ctx.strokeStyle = "rgba(69, 26, 3, 0.98)";
+            ctx.lineWidth = cs - 16;
+            ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+
+            ctx.strokeStyle = "#fde047";
+            ctx.lineWidth = 4;
+            ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+          }
+        }
+      }
+      for (const [dr, dc] of offs) {
+        const px = dc * step + cs * 0.5;
+        const py = dr * step + cs * 0.5;
+        ctx.fillStyle = "#fbbf24";
+        ctx.beginPath();
+        ctx.arc(px, py, 8.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#fef08a";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(px, py, 13, state.clock * 2.5, state.clock * 2.5 + Math.PI * 1.4);
+        ctx.stroke();
+      }
+      const [fr, fc] = offs[0];
+      const tagX = fc * step + 6;
+      const tagY = fr * step + 6;
+      ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+      roundRect(tagX, tagY, cs - 12, 14, 4);
+      ctx.fill();
+      ctx.fillStyle = "#fde047";
+      ctx.font = "bold 9px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`↻L核 Lv.${mod.level}`, tagX + (cs - 12) * 0.5, tagY + 10.5);
+      ctx.restore();
+      return;
+    }
+
+    // 1x1 标准模块（脉冲机炮 / 电弧棱镜 / 超频电池）
+    ctx.translate(cs * 0.5, cs * 0.5);
+    if (mod.spdBonus > 0 && !cfg.isSupport) {
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.8)";
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 22, state.clock * 2.2, state.clock * 2.2 + Math.PI * 1.85);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    if (mod.type === "pulse") {
+      ctx.fillStyle = "rgba(8, 47, 73, 0.9)";
+      ctx.strokeStyle = cfg.color;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      for (let i = 0; i < 6; i++) {
+        const a = (Math.PI / 3) * i - Math.PI / 6;
+        const px = Math.cos(a) * 16;
+        const py = Math.sin(a) * 16;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = cfg.color;
+      const barrels = Math.min(3, mod.level);
+      for (let b = 0; b < barrels; b++) {
+        const bx = (b - (barrels - 1) * 0.5) * 5.5;
+        ctx.fillRect(bx - 2, -19, 4, 8);
+      }
+      if (mod.level >= 4) {
+        ctx.fillStyle = "#fde047";
+        ctx.beginPath(); ctx.arc(0, 0, 5, 0, Math.PI * 2); ctx.fill();
+      }
+    } else if (mod.type === "prism") {
+      ctx.fillStyle = "rgba(74, 4, 78, 0.88)";
+      ctx.strokeStyle = cfg.color;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(0, -17);
+      ctx.lineTo(14.5, 0);
+      ctx.lineTo(0, 16.5);
+      ctx.lineTo(-14.5, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.strokeStyle = "#f5d0fe";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(0, -1, 6 + mod.level * 1.2, 0, Math.PI * 2);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = "rgba(69, 26, 3, 0.92)";
+      ctx.strokeStyle = cfg.color;
+      ctx.lineWidth = 2.2;
+      roundRect(-15.5, -15.5, 31, 31, 7);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = cfg.color;
+      ctx.fillRect(-3, -10.5, 6, 21);
+      ctx.fillRect(-10.5, -3, 21, 6);
+    }
+
+    ctx.fillStyle = mod.level >= 3 ? "#fde047" : "#f8fafc";
+    ctx.font = "bold 10px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(`Lv.${mod.level}`, 26, 25);
+
+    if (mod.spdBonus > 0 && !cfg.isSupport) {
+      ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+      roundRect(-28, -28, 34, 12, 4);
+      ctx.fill();
+      ctx.fillStyle = "#fbbf24";
+      ctx.font = "bold 8.5px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText(`+${Math.round(mod.spdBonus * 100)}%`, -26, -19);
+    }
+    ctx.restore();
+  }
+
+  function render() {
+    const cw = canvas.width / dpr;
+    const ch = canvas.height / dpr;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    ctx.fillStyle = "#040711";
+    ctx.fillRect(0, 0, cw, ch);
+
+    let sx = 0, sy = 0;
+    if (state.shakeTime > 0) {
+      sx = (Math.random() - 0.5) * state.shakeMag * 2;
+      sy = (Math.random() - 0.5) * state.shakeMag * 2;
+    }
+
+    ctx.translate(viewOffsetX + sx, viewOffsetY + sy);
+    ctx.scale(viewScale, viewScale);
+
+    ctx.save();
+    roundRect(0, 0, L.W, L.H, 14);
+    ctx.clip();
+
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, L.H);
+    bgGrad.addColorStop(0, "#091022");
+    bgGrad.addColorStop(0.5, "#0b1428");
+    bgGrad.addColorStop(1, "#070c18");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, L.W, L.H);
+
+    // ---------------- A. 顶部状态栏 HUD ----------------
+    const hb = L.hudBar;
+    ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+    roundRect(hb.x, hb.y, hb.w, hb.h, 9);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const phaseLabel = state.phase === "combat" ? "迎敌" : (state.phase === "augment" ? "改装" : "备战");
+    ctx.fillStyle = state.phase === "combat" ? "#f43f5e" : "#38bdf8";
+    ctx.font = "bold 12.5px sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText(`第 ${state.wave}/${CONFIG.maxWaves} 波·${phaseLabel}`, hb.x + 10, hb.y + 24);
+
+    ctx.fillStyle = "#fbbf24";
+    ctx.font = "bold 13px sans-serif";
+    ctx.fillText(`◆ ${state.gold}`, hb.x + 124, hb.y + 24);
+
+    if (L.mode === "landscape") {
+      const hasteTxt = state.hasteBuffTimer > 0 ? ` · ⚡闪避超频+${Math.round(state.hasteBuffBonus * 100)}%` : "";
+      ctx.fillStyle = state.hasteBuffTimer > 0 ? "#fde047" : "#67e8f9";
+      ctx.font = "12px sans-serif";
+      ctx.fillText(`⚡ 期望火力 ${state.totalExpectedDps} DPS · 连线 ${state.synergyLinks.length} 处${hasteTxt}`, hb.x + 206, hb.y + 24);
+    }
+
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "11px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(`得分 ${state.score}`, hb.x + hb.w - 10, hb.y + 24);
+
+    const sb = L.speedBtn, mb = L.muteBtn;
+    ctx.fillStyle = state.speedMult === 2 ? "rgba(251, 191, 36, 0.24)" : "rgba(30, 41, 59, 0.9)";
+    roundRect(sb.x, sb.y, sb.w, sb.h, 8);
+    ctx.fill();
+    ctx.strokeStyle = state.speedMult === 2 ? "#fbbf24" : "#475569";
+    ctx.stroke();
+    ctx.fillStyle = state.speedMult === 2 ? "#fde047" : "#cbd5e1";
+    ctx.font = "bold 12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`${state.speedMult}x`, sb.x + sb.w * 0.5, sb.y + 24);
+
+    ctx.fillStyle = "rgba(30, 41, 59, 0.9)";
+    roundRect(mb.x, mb.y, mb.w, mb.h, 8);
+    ctx.fill();
+    ctx.strokeStyle = "#475569";
+    ctx.stroke();
+    ctx.fillStyle = Sfx.muted ? "#64748b" : "#38bdf8";
+    ctx.font = "14px sans-serif";
+    ctx.fillText(Sfx.muted ? "🔇" : "🔊", mb.x + mb.w * 0.5, mb.y + 24);
+
+    // ---------------- B. 战场交火通道 ----------------
+    const ln = L.lane;
+    ctx.fillStyle = "rgba(6, 11, 25, 0.92)";
+    roundRect(ln.x, ln.y, ln.w, ln.h, 10);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(30, 58, 138, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.06)";
+    for (let gx = ln.x + 42; gx < ln.x + ln.w - 10; gx += 42) {
+      ctx.beginPath(); ctx.moveTo(gx, ln.y); ctx.lineTo(gx, ln.y + ln.h); ctx.stroke();
+    }
+    for (let gy = ln.y + 40; gy < ln.y + ln.h - 10; gy += 40) {
+      ctx.beginPath(); ctx.moveTo(ln.x + 2, gy); ctx.lineTo(ln.x + ln.w - 2, gy); ctx.stroke();
+    }
+
+    // 磁轨重炮超载等离子灼烧带
+    for (const pz of state.plasmaZones) {
+      const px = ln.x + pz.u * ln.w;
+      const pw = Math.max(16, pz.widthNorm * ln.w * 2);
+      ctx.save();
+      ctx.globalAlpha = 0.28 * (pz.life / pz.maxLife);
+      ctx.fillStyle = "#10b981";
+      ctx.fillRect(px - pw * 0.5, ln.y + 4, pw, ln.h - 8);
+      ctx.restore();
+    }
+
+    if (state.phase === "prepare") {
+      const nextWaveCfg = CONFIG.waves[state.wave - 1];
+      const summary = nextWaveCfg.list.map(([k, n]) => `${CONFIG.enemies[k].name}×${n}`).join("  ");
+      ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+      roundRect(ln.x + 12, ln.y + 12, ln.w - 24, 32, 8);
+      ctx.fill();
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`⚠️ 下波敌情：${summary}`, ln.x + ln.w * 0.5, ln.y + 32);
+
+      if (state.wave === 1 && state.buyCount === 0) {
+        ctx.fillStyle = "rgba(52, 211, 153, 0.9)";
+        ctx.font = "bold 11.5px sans-serif";
+        ctx.fillText("✨ 单击绿色双格【磁轨重炮】体验 90° 旋转，合并同级机炮后开战！", ln.x + ln.w * 0.5, ln.y + ln.h * 0.56);
+      }
+    }
+
+    // 环形冲击波（极寒新星 / 连锁殉爆 / 纳米反震）
+    for (const sw of state.shockwaves) {
+      const t = 1 - sw.life / sw.maxLife;
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, 1 - t);
+      ctx.strokeStyle = sw.color;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, 8 + sw.maxR * t, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const e of state.enemies) {
+      const ep = enemyPos(e);
+      ctx.save();
+      ctx.translate(ep.x, ep.y);
+      ctx.fillStyle = e.hitFlash > 0 ? "#ffffff" : e.color;
+      ctx.strokeStyle = e.slowTimer > 0 ? "#67e8f9" : "rgba(255,255,255,0.65)";
+      ctx.lineWidth = e.isBoss ? 2.6 : 1.6;
+
+      ctx.beginPath();
+      if (e.kind === "swarm" || e.kind === "runner") {
+        ctx.moveTo(0, e.radius);
+        ctx.lineTo(-e.radius * 0.88, -e.radius * 0.85);
+        ctx.lineTo(e.radius * 0.88, -e.radius * 0.85);
+      } else if (e.kind === "tank") {
+        roundRect(-e.radius, -e.radius, e.radius * 2, e.radius * 2, 4);
+      } else {
+        for (let s = 0; s < 6; s++) {
+          const a = (Math.PI / 3) * s + state.clock * 0.7;
+          const px = Math.cos(a) * e.radius;
+          const py = Math.sin(a) * e.radius;
+          if (s === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      const bw = Math.max(24, e.radius * 2.1);
+      const ratio = Math.max(0, e.hp / e.maxHp);
+      ctx.fillStyle = "rgba(15,23,42,0.85)";
+      ctx.fillRect(-bw * 0.5, -e.radius - 9, bw, 4.5);
+      ctx.fillStyle = e.isBoss ? "#f43f5e" : "#34d399";
+      ctx.fillRect(-bw * 0.5, -e.radius - 9, bw * ratio, 4.5);
+      ctx.restore();
+    }
+
+    // ---------------- C. 防线能量护盾横梁 ----------------
+    const sh = L.shield;
+    const hpRatio = Math.max(0, state.hp / state.maxHp);
+    ctx.fillStyle = "rgba(15, 23, 42, 0.95)";
+    roundRect(sh.x, sh.y, sh.w, sh.h, 6);
+    ctx.fill();
+
+    const shieldColor = hpRatio > 0.5 ? "#22d3ee" : (hpRatio > 0.25 ? "#fbbf24" : "#f43f5e");
+    ctx.fillStyle = shieldColor;
+    roundRect(sh.x + 2, sh.y + 2, Math.max(0, (sh.w - 4) * hpRatio), sh.h - 4, 5);
+    ctx.fill();
+
+    ctx.fillStyle = "#020617";
+    ctx.font = "bold 10.5px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`🛡️ 防线护盾 ${state.hp} / ${state.maxHp}`, sh.x + sh.w * 0.5, sh.y + sh.h - 5);
+
+    // 顶部提示语 + 已选肉鸽词条徽章条
+    ctx.textAlign = "center";
+    if (state.toast.timer > 0) {
+      ctx.fillStyle = state.toast.color;
+      ctx.font = "bold 11px sans-serif";
+      ctx.fillText(state.toast.text, L.infoPos.x, L.infoPos.y);
+    } else {
+      ctx.fillStyle = state.hasteBuffTimer > 0 ? "#fde047" : "#94a3b8";
+      ctx.font = "11px sans-serif";
+      ctx.fillText(
+        state.hasteBuffTimer > 0
+          ? `⚡ 战术狂暴超频中 (+${Math.round(state.hasteBuffBonus * 100)}%攻速 · 剩余 ${state.hasteBuffTimer.toFixed(1)}s)`
+          : (L.mode === "landscape"
+            ? "💡 单击异形件90°旋转 · 躲避红色砸格预警触发狂暴超频"
+            : `⚡ 期望总火力：${state.totalExpectedDps} DPS  ·  超频连线：${state.synergyLinks.length} 处`),
+        L.infoPos.x,
+        L.infoPos.y
+      );
+    }
+
+    const activeAugIds = Object.keys(state.augments).filter((k) => state.augments[k] > 0);
+    if (activeAugIds.length > 0) {
+      const badges = activeAugIds.map((id) => {
+        const a = CONFIG.augments.find((x) => x.id === id);
+        return a ? `${a.name}${state.augments[id] > 1 ? "×" + state.augments[id] : ""}` : id;
+      }).join(" · ");
+      ctx.fillStyle = "#a78bfa";
+      ctx.font = "bold 9.5px sans-serif";
+      ctx.fillText(`🧬 改装: ${badges}`, L.infoPos.x, L.augRowY);
+    }
+
+    // ---------------- D. 4x4 异形战术背包网格 ----------------
+    const gc = L.gridCard;
+    ctx.fillStyle = "rgba(15, 23, 42, 0.76)";
+    roundRect(gc.x, gc.y, gc.w, gc.h, 14);
+    ctx.fill();
+    ctx.strokeStyle = state.hasteBuffTimer > 0 ? "rgba(250, 204, 21, 0.55)" : "rgba(56, 189, 248, 0.22)";
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    // 预计算拖拽落点预览格集合
+    const previewCells = new Set();
+    let previewColor = "rgba(56, 189, 248, 0.5)";
+    if (state.drag && state.drag.moved && !isOverRecycleDock(state.drag.x, state.drag.y)) {
+      const cand = computeDragCandidateAnchor(state.drag);
+      if (cand) {
+        const [candR, candC] = cand;
+        for (const [nr, nc] of getModuleCells(state.drag.mod, candR, candC, state.drag.mod.rot)) {
+          previewCells.add(`${nr},${nc}`);
+        }
+        const plan = planMoveOrSwap(state.drag.mod, candR, candC, state.drag.mod.rot);
+        previewColor = plan ? "#34d399" : "#fb7185";
+      }
+    }
+
+    const half = L.cellSize * 0.5;
+    const step = L.cellSize + L.cellGap;
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const cx = L.gridX + c * step;
+        const cy = L.gridY + r * step;
+        const locked = state.lockedMask[r][c];
+        const cellMod = state.grid[r][c];
+        const inPreview = previewCells.has(`${r},${c}`);
+
+        let borderCol = "rgba(71, 85, 105, 0.55)";
+        let bgCol = "rgba(15, 23, 42, 0.92)";
+
+        if (locked) {
+          bgCol = "rgba(30, 27, 18, 0.72)";
+          borderCol = "rgba(251, 191, 36, 0.45)";
+        } else if (inPreview) {
+          bgCol = "rgba(16, 185, 129, 0.22)";
+          borderCol = previewColor;
+        } else if (state.drag && state.drag.moved && cellMod && cellMod.id !== state.drag.mod.id && cellMod.type === state.drag.mod.type && cellMod.level === state.drag.mod.level && cellMod.level < 4) {
+          bgCol = "rgba(250, 204, 21, 0.22)";
+          borderCol = "#fde047";
+        }
+
+        ctx.fillStyle = bgCol;
+        roundRect(cx, cy, L.cellSize, L.cellSize, 10);
+        ctx.fill();
+        ctx.strokeStyle = borderCol;
+        ctx.lineWidth = inPreview ? 2.2 : 1.5;
+        if (locked) ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (locked) {
+          ctx.fillStyle = "#fbbf24";
+          ctx.font = "bold 10.5px sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("🔒 扩容", cx + half, cy + half - 2);
+          ctx.fillStyle = "#94a3b8";
+          ctx.font = "9px sans-serif";
+          ctx.fillText("点击解锁", cx + half, cy + half + 13);
+        }
+      }
+    }
+
+    // 绘制一体式单格/多格模块
+    for (const m of state.modules) {
+      const draggingSelf = state.drag && state.drag.mod.id === m.id && state.drag.moved;
+      const ax = L.gridX + m.c * step;
+      const ay = L.gridY + m.r * step;
+      drawPolyModule(m, ax, ay, draggingSelf ? 0.25 : 1);
+    }
+
+    // 绘制冰封瘫痪格子晶体遮罩
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const ft = state.frozenCells[r][c];
+        if (ft <= 0) continue;
+        const cx = L.gridX + c * step;
+        const cy = L.gridY + r * step;
+        ctx.save();
+        ctx.fillStyle = "rgba(14, 165, 233, 0.44)";
+        roundRect(cx + 2, cy + 2, L.cellSize - 4, L.cellSize - 4, 9);
+        ctx.fill();
+        ctx.strokeStyle = "#67e8f9";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = "#e0f2fe";
+        ctx.font = "bold 10.5px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`❄️ ${ft.toFixed(1)}s`, cx + half, cy + half + 4);
+        ctx.restore();
+      }
+    }
+
+    // 绘制供电超频能量连线
+    for (const lk of state.synergyLinks) {
+      const p1 = cellCenter(lk.r1, lk.c1);
+      const p2 = cellCenter(lk.r2, lk.c2);
+      ctx.save();
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([5, 4]);
+      ctx.lineDashOffset = -state.clock * 28;
+      ctx.beginPath();
+      ctx.moveTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 绘制敌方投掷冰封弹红圈预警 + 抛物轨迹！
+    for (const b of state.cellBombs) {
+      const tp = cellCenter(b.r, b.c);
+      const prog = 1 - Math.max(0, b.timer / b.maxTimer);
+      const safeNow = !state.grid[b.r][b.c] || CONFIG.modules[state.grid[b.r][b.c].type].isSupport;
+      const col = safeNow ? "#34d399" : "#f43f5e";
+
+      ctx.save();
+      // 抛物预警虚线与飞行冰弹
+      ctx.strokeStyle = safeNow ? "rgba(52, 211, 153, 0.45)" : "rgba(244, 63, 94, 0.55)";
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      const ctrlX = (b.fromX + tp.x) * 0.5;
+      const ctrlY = Math.min(b.fromY, tp.y) - 48;
+      ctx.moveTo(b.fromX, b.fromY);
+      ctx.quadraticCurveTo(ctrlX, ctrlY, tp.x, tp.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 二次贝塞尔插值当前炸弹坐标
+      const inv = 1 - prog;
+      const bx = inv * inv * b.fromX + 2 * inv * prog * ctrlX + prog * prog * tp.x;
+      const by = inv * inv * b.fromY + 2 * inv * prog * ctrlY + prog * prog * tp.y;
+      ctx.fillStyle = "#67e8f9";
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(bx, by, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // 目标格收缩红圈准星
+      const pulseR = 10 + (1 - prog) * 18;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(tp.x, tp.y, pulseR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+      roundRect(tp.x - 26, tp.y - 28, 52, 14, 4);
+      ctx.fill();
+      ctx.fillStyle = safeNow ? "#6ee7b7" : "#fda4af";
+      ctx.font = "bold 9.5px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(safeNow ? "✓已闪避" : `⚠️${b.timer.toFixed(1)}s`, tp.x, tp.y - 18);
+      ctx.restore();
+    }
+
+    // 磁轨重炮贯穿巨型激光束 + 连锁闪电 + 弹丸
+    for (const rb of state.railBeams) {
+      const a = Math.max(0, rb.life / rb.maxLife);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.strokeStyle = rb.isCrit ? "#fde047" : "#10b981";
+      ctx.lineWidth = rb.width;
+      ctx.beginPath();
+      ctx.moveTo(rb.laneX, ln.y + ln.h);
+      ctx.lineTo(rb.laneX, ln.y + 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = "#ecfdf5";
+      ctx.lineWidth = Math.max(2, rb.width * 0.38);
+      ctx.beginPath();
+      ctx.moveTo(rb.fromX, rb.fromY);
+      ctx.lineTo(rb.laneX, ln.y + ln.h - 4);
+      ctx.lineTo(rb.laneX, ln.y + 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const l of state.lightnings) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, l.life / l.maxLife);
+      ctx.strokeStyle = l.isCrit ? "#fde047" : "#e879f9";
+      ctx.lineWidth = l.isCrit ? 2.8 : 2.0;
+      ctx.beginPath();
+      l.pts.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x + (Math.random() - 0.5) * 6, pt.y + (Math.random() - 0.5) * 6);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+    for (const p of state.projectiles) {
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.isCrit ? 4.2 : 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ---------------- E. 操作坞（拖拽时变为出售回收区） ----------------
+    if (state.drag && state.drag.moved) {
+      const dz = L.dockZone;
+      const refund = moduleSellValue(state.drag.mod);
+      const hot = isOverRecycleDock(state.drag.x, state.drag.y);
+      ctx.fillStyle = hot ? "rgba(225, 29, 72, 0.42)" : "rgba(30, 41, 59, 0.92)";
+      roundRect(dz.x, dz.y, dz.w, dz.h, 12);
+      ctx.fill();
+      ctx.strokeStyle = hot ? "#fb7185" : "#64748b";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 13px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(`🗑️ 松手出售回收 ${CONFIG.modules[state.drag.mod.type].name} (+${refund}金币)`, dz.x + dz.w * 0.5, dz.y + dz.h * 0.56);
+    } else {
+      const b1 = L.btnBuy, b2 = L.btnMid, b3 = L.btnFight;
+      const cost = currentBuyCost();
+      const canBuy = state.gold >= cost;
+      ctx.fillStyle = canBuy ? "rgba(14, 116, 144, 0.45)" : "rgba(30, 41, 59, 0.75)";
+      roundRect(b1.x, b1.y, b1.w, b1.h, 12);
+      ctx.fill();
+      ctx.strokeStyle = canBuy ? "#22d3ee" : "#475569";
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.fillStyle = canBuy ? "#f8fafc" : "#94a3b8";
+      ctx.font = "bold 12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("＋ 购买模块", b1.x + b1.w * 0.5, b1.y + b1.h * 0.37);
+      ctx.fillStyle = canBuy ? "#fde047" : "#fb7185";
+      ctx.font = "bold 11.5px sans-serif";
+      ctx.fillText(`◆ ${cost} 金币`, b1.x + b1.w * 0.5, b1.y + b1.h * 0.65);
+      ctx.fillStyle = "#64748b";
+      ctx.font = "8.8px sans-serif";
+      ctx.fillText(`含异形重炮·保底${state.pityCounter}/${CONFIG.lootPity.hardPity}`, b1.x + b1.w * 0.5, b1.y + b1.h * 0.89);
+
+      let b2Title = "🎯 集火切换";
+      let b2Sub = state.targetMode === "front" ? "前排优先" : "首领优先";
+      let b2Col = "#a78bfa";
+      if (state.phase === "prepare" && state.supplyUsedWave !== state.wave) {
+        b2Title = "🎁 异形空投";
+        b2Sub = "免费L核/重炮";
+        b2Col = "#fbbf24";
+      } else if (!state.cornersUnlocked) {
+        b2Title = "🔓 扩容2格";
+        b2Sub = "激励开封印格";
+        b2Col = "#fbbf24";
+      }
+      ctx.fillStyle = "rgba(30, 41, 59, 0.88)";
+      roundRect(b2.x, b2.y, b2.w, b2.h, 12);
+      ctx.fill();
+      ctx.strokeStyle = b2Col;
+      ctx.stroke();
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 12px sans-serif";
+      ctx.fillText(b2Title, b2.x + b2.w * 0.5, b2.y + b2.h * 0.44);
+      ctx.fillStyle = b2Col;
+      ctx.font = "10.5px sans-serif";
+      ctx.fillText(b2Sub, b2.x + b2.w * 0.5, b2.y + b2.h * 0.74);
+
+      const isPrep = state.phase === "prepare";
+      ctx.fillStyle = isPrep ? "rgba(16, 185, 129, 0.36)" : "rgba(225, 29, 72, 0.25)";
+      roundRect(b3.x, b3.y, b3.w, b3.h, 12);
+      ctx.fill();
+      ctx.strokeStyle = isPrep ? "#34d399" : "#fb7185";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 13px sans-serif";
+      if (isPrep) {
+        ctx.fillText("⚔️ 开战迎敌", b3.x + b3.w * 0.5, b3.y + b3.h * 0.44);
+        ctx.fillStyle = "#6ee7b7";
+        ctx.font = "10.5px sans-serif";
+        ctx.fillText(`第 ${state.wave} / ${CONFIG.maxWaves} 波`, b3.x + b3.w * 0.5, b3.y + b3.h * 0.74);
+      } else {
+        const rem = state.spawnQueue.length + state.enemies.length;
+        ctx.fillText("🔥 迎敌中", b3.x + b3.w * 0.5, b3.y + b3.h * 0.44);
+        ctx.fillStyle = "#fda4af";
+        ctx.font = "10.5px sans-serif";
+        ctx.fillText(`剩余敌军 ${rem}`, b3.x + b3.w * 0.5, b3.y + b3.h * 0.74);
+      }
+    }
+
+    // 拖拽中跟随手指绘制完整异形模块
+    if (state.drag && state.drag.moved) {
+      const fx = state.drag.x - state.drag.grabDc * step - half;
+      const fy = state.drag.y - state.drag.grabDr * step - half - 10;
+      drawPolyModule(state.drag.mod, fx, fy, 0.94);
+    }
+
+    for (const p of state.particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    for (const ft of state.floatTexts) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
+      ctx.fillStyle = ft.color;
+      ctx.font = `bold ${Math.round(12 * ft.scale)}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.fillText(ft.text, ft.x, ft.y);
+      ctx.restore();
+    }
+
+    // ---------------- F. 波次通关「肉鸽三选一战术改装」弹窗 ----------------
+    if (state.phase === "augment") {
+      const am = augmentModalRects();
+      ctx.fillStyle = "rgba(2, 6, 23, 0.84)";
+      ctx.fillRect(0, 0, L.W, L.H);
+
+      ctx.fillStyle = "rgba(15, 23, 42, 0.97)";
+      roundRect(am.panel.x, am.panel.y, am.panel.w, am.panel.h, 16);
+      ctx.fill();
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#fde047";
+      ctx.font = "bold 19px sans-serif";
+      ctx.fillText(`⚡ 第 ${state.wave - 1} 波突破 · 战术改装三选一`, L.W * 0.5, am.panel.y + 34);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11.5px sans-serif";
+      ctx.fillText("选择 1 项核心词条构筑本局流派（支持数字键 1 / 2 / 3 速选）", L.W * 0.5, am.panel.y + 58);
+
+      am.cards.forEach((box, idx) => {
+        const aug = state.augmentChoices[idx];
+        if (!aug) return;
+        const curLv = augCount(aug.id);
+
+        ctx.fillStyle = "rgba(30, 41, 59, 0.94)";
+        roundRect(box.x, box.y, box.w, box.h, 12);
+        ctx.fill();
+        ctx.strokeStyle = aug.color;
+        ctx.lineWidth = 1.9;
+        ctx.stroke();
+
+        // 顶部标签
+        ctx.fillStyle = aug.color;
+        ctx.font = "bold 14px sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText(`${idx + 1}. ${aug.name}`, box.x + 14, box.y + 26);
+
+        ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+        roundRect(box.x + box.w - 68, box.y + 10, 56, 20, 6);
+        ctx.fill();
+        ctx.fillStyle = "#e2e8f0";
+        ctx.font = "10px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`${aug.tag}`, box.x + box.w - 40, box.y + 24);
+
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "11.5px sans-serif";
+        ctx.textAlign = "left";
+        wrapCanvasText(aug.desc, box.x + 14, box.y + 50, box.w - 28, 17);
+
+        ctx.fillStyle = "#fde047";
+        ctx.font = "bold 10px sans-serif";
+        ctx.textAlign = "right";
+        ctx.fillText(`叠层 ${curLv + 1}/${aug.maxStack}`, box.x + box.w - 14, box.y + box.h - 10);
+      });
+
+      if (state.rerollUsedWave !== state.wave) {
+        ctx.fillStyle = "rgba(251, 191, 36, 0.22)";
+        roundRect(am.reroll.x, am.reroll.y, am.reroll.w, am.reroll.h, 10);
+        ctx.fill();
+        ctx.strokeStyle = "#fbbf24";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.fillStyle = "#fde047";
+        ctx.font = "bold 12.5px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("🎬 激励免费换一批改装词条", L.W * 0.5, am.reroll.y + 25);
+      }
+    }
+
+    // ---------------- G. 居中胜负结算弹窗 ----------------
+    if (state.phase === "gameover" || state.phase === "victory") {
+      const m = modalRects();
+      ctx.fillStyle = "rgba(2, 6, 23, 0.84)";
+      ctx.fillRect(0, 0, L.W, L.H);
+
+      ctx.fillStyle = "rgba(15, 23, 42, 0.97)";
+      roundRect(m.card.x, m.card.y, m.card.w, m.card.h, 16);
+      ctx.fill();
+      ctx.strokeStyle = state.phase === "victory" ? "#34d399" : "#f43f5e";
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      const cx = L.W * 0.5;
+      ctx.textAlign = "center";
+      ctx.fillStyle = state.phase === "victory" ? "#34d399" : "#fb7185";
+      ctx.font = "bold 23px sans-serif";
+      ctx.fillText(state.phase === "victory" ? "🏆 防线完美坚守！" : "⚠️ 防线护盾过载", cx, m.card.y + 50);
+
+      ctx.fillStyle = "#e2e8f0";
+      ctx.font = "13.5px sans-serif";
+      ctx.fillText(`抵达波次：第 ${state.wave} / ${CONFIG.maxWaves} 波  ·  完美闪避 ${state.dodgeCount} 次`, cx, m.card.y + 92);
+      ctx.fillText(`本局战绩：${state.score} 分  (历史最高 ${state.bestScore})`, cx, m.card.y + 118);
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "11.5px sans-serif";
+      ctx.fillText(
+        state.phase === "victory"
+          ? "异形重炮与肉鸽改装矩阵已彻底粉碎终焉六角核！"
+          : "提示：用 L 型超频核包裹双格磁轨重炮可令贯穿火力暴涨",
+        cx,
+        m.card.y + 152
+      );
+
+      if (state.phase === "gameover" && !state.reviveUsed) {
+        ctx.fillStyle = "rgba(251, 191, 36, 0.25)";
+        roundRect(m.revive.x, m.revive.y, m.revive.w, m.revive.h, 10);
+        ctx.fill();
+        ctx.strokeStyle = "#fbbf24";
+        ctx.stroke();
+        ctx.fillStyle = "#fde047";
+        ctx.font = "bold 13.5px sans-serif";
+        ctx.fillText("🎬 激励复活：EMP清场 + 恢复70%护盾", cx, m.revive.y + 28);
+      }
+
+      const rb = state.phase === "victory" ? m.retryVictory : m.retryGameOver;
+      ctx.fillStyle = "rgba(34, 211, 238, 0.24)";
+      roundRect(rb.x, rb.y, rb.w, rb.h, 10);
+      ctx.fill();
+      ctx.strokeStyle = "#22d3ee";
+      ctx.stroke();
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "bold 14px sans-serif";
+      ctx.fillText("🔄 再来一局 (快捷键 R)", cx, rb.y + 28);
+    }
+
+    if (MiniBridge.adPlaying) {
+      ctx.fillStyle = "rgba(2, 6, 23, 0.78)";
+      ctx.fillRect(0, 0, L.W, L.H);
+      ctx.fillStyle = "#fde047";
+      ctx.font = "bold 15px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(MiniBridge.adBannerText || "🎬 激励视频加载中...", L.W * 0.5, L.H * 0.5);
+    }
+
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.28)";
+    ctx.lineWidth = 2;
+    roundRect(1, 1, L.W - 2, L.H - 2, 14);
+    ctx.stroke();
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  let lastTime = performance.now();
+  function frame(now) {
+    const rawDt = Math.max(0.0001, (now - lastTime) / 1000);
+    lastTime = now;
+    const dt = Math.min(0.05, rawDt);
+    state.fps = Math.round(state.fps * 0.9 + (1 / rawDt) * 0.1);
+    state.clock += dt;
+
+    if (!MiniBridge.adPlaying) {
+      if (state.hitstop > 0) {
+        state.hitstop = Math.max(0, state.hitstop - dt);
+      } else if (state.phase === "combat") {
+        updateCombat(dt * state.speedMult);
+      }
+      updateEffects(dt);
+    }
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  window.__gameState = () => {
+    let used = 0, unlocked = 0, frozen = 0;
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        if (!state.lockedMask[r][c]) {
+          unlocked += 1;
+          if (state.grid[r][c]) used += 1;
+        }
+        if (state.frozenCells[r][c] > 0) frozen += 1;
+      }
+    }
+    return {
+      version: "2.0",
+      layoutMode: L.mode,
+      phase: state.phase,
+      wave: state.wave,
+      maxWaves: CONFIG.maxWaves,
+      gold: state.gold,
+      score: state.score,
+      bestScore: state.bestScore,
+      hp: state.hp,
+      maxHp: state.maxHp,
+      fps: state.fps,
+      moduleCount: state.modules.length,
+      polyModuleCount: state.modules.filter((m) => CONFIG.modules[m.type].cells > 1).length,
+      rotateCount: state.rotateCount,
+      dodgeCount: state.dodgeCount,
+      activeBombs: state.cellBombs.length,
+      frozenCells: frozen,
+      augments: { ...state.augments },
+      augmentChoices: state.augmentChoices.map((a) => a.id),
+      gridUsed: used,
+      gridUnlocked: unlocked,
+      synergyLinks: state.synergyLinks.length,
+      totalExpectedDps: state.totalExpectedDps,
+      enemiesAlive: state.enemies.length + state.spawnQueue.length,
+    };
+  };
+
+  initRun();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
